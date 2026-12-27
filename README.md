@@ -8,14 +8,27 @@
 
 从 [GitHub Releases](https://github.com/ly01112020/tuqing/releases) 下载 Windows x64 版，解压后双击 `tuqing.exe`。运行需要 [Microsoft Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
-1. 选择一张或多张图片，也可以选择整个文件夹或把文件拖入窗口。支持混合选择不同格式。
-2. 默认包含子目录。批量结果写入所选文件夹下的「已压缩」，保留目录层级。同名文件自动编号。
-3. 点击「开始对比」，拖动滑块查看压缩差异。支持按住空格查看原图、放大到 100% 或 200%，以及切换预览底色。
+1. 点击「添加图片或文件夹」，在 Windows 系统窗口中选中图片或文件夹，点击「添加所选」。按住 Ctrl 可混选，也可以直接拖入图轻。
+2. 确认待压缩队列和压缩模式，点击「开始压缩」。默认包含子目录。
+3. 结果写入「已压缩」文件夹，保留目录层级。同名文件自动编号。
+4. 点击「开始对比」，拖动滑块查看压缩差异。支持按住空格查看原图、放大到 100% 或 200%，以及切换预览底色。
+5. 「返回目录」可回到添加页面，「查看记录」会重新显示本次会话的结果。「清空记录」只清除记录和临时预览，保留待压缩队列、原图和已保存文件。
+
+## 局域网服务 · v1.0.1
+
+1. 在主机上勾选底部「局域网服务」，点击「复制地址」。应用会选用一个已连接的私有 IPv4 地址，优先使用 8787 端口。端口占用时请以界面显示的实际地址为准。
+2. 同一局域网的电脑或手机在浏览器打开该地址。选择或拖入一张或多张图片，选择模式，点击「开始压缩」后才会上传。主机依次处理图片。
+3. 点击「开始对比」预览效果，点击每张图的「下载」手动保存。体积未减小时会标明「下载试压图」。结果仅在当前网页中保留，刷新、关闭页面或清空记录前请先下载。
+4. 取消勾选或退出桌面应用即可关闭服务，中途关闭会中断尚未完成的请求。
+
+服务默认关闭。开启后使用明文 HTTP，能访问该地址的内网用户均可使用，无需登录。请仅在可信网络中开启。网页上传的图片在主机内存中处理，应用不会将其写到本机目录，也不提供浏览主机文件的入口。
+
+## 压缩模式
 
 | 模式 | 适用场景 |
 | --- | --- |
-| 智能压缩 | 平衡画质和体积，PNG 以减小 60% 为目标，实际比例随图片而变 |
-| 小体积 | PNG 使用调色板量化，JPEG 和 WebP 使用较低的编码画质 |
+| 智能压缩 | PNG 尝试无损调色板或预测编码，JPEG 优先保留完整色度，WebP 视结果尝试无损编码 |
+| 小体积 | PNG 优先调色板量化，渐变图可能改用真彩编码。JPEG 和 WebP 使用较低的编码画质 |
 | 像素无损 | 支持 PNG 和 WebP，验证解码后的像素一致，可能去除附加元数据。JPEG 可使用前两种模式 |
 
 支持单张最大 128 MiB、3200 万像素的静态图片。APNG、动态 WebP 和 16 位通道 PNG 暂不支持。遇到体积未减小的结果，可以预览或切换模式重试。
@@ -27,6 +40,7 @@
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-msvc
 cargo +stable-x86_64-pc-windows-msvc test --locked --release
+$env:CFLAGS_x86_64_pc_windows_msvc = '/MT'
 cargo +stable-x86_64-pc-windows-msvc rustc --locked --release --bin tuqing -- -C target-feature=+crt-static
 ```
 
@@ -41,5 +55,7 @@ cargo +stable-x86_64-pc-windows-msvc rustc --locked --release --bin tuqing -- -C
 ## 许可
 
 图轻以 [GPL-3.0-or-later](LICENSE) 开源。依赖 libimagequant 的版权声明见 [imagequant-COPYRIGHT](imagequant-COPYRIGHT)。
+
+WebP 编码使用 libwebp，版权和授权说明见 [libwebp-COPYING](libwebp-COPYING) 和 [libwebp-PATENTS](libwebp-PATENTS)。
 
 This software is based in part on the work of the Independent JPEG Group.

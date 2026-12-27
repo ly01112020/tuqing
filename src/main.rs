@@ -1,11 +1,14 @@
 #![windows_subsystem = "windows"]
 mod codec;
+mod picker;
+mod service;
 use codec::{Format, Mode};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -50,6 +53,83 @@ impl Input {
             None => Ok(parent.join("已压缩")),
         }
     }
+}
+
+enum Queued {
+    Folder(PathBuf),
+    File(Input, Option<Mode>),
+}
+
+impl Queued {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Folder(path) => path,
+            Self::File(input, _) => &input.path,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Folder(_) => "文件夹",
+            Self::File(_, Some(mode)) => mode_label(*mode),
+            Self::File(_, None) => "图片",
+        }
+    }
+}
+
+fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Smart => "智能压缩",
+        Mode::Lossless => "像素无损",
+        Mode::Compact => "小体积",
+    }
+}
+
+fn stage_paths(queue: &mut Vec<Queued>, paths: Vec<PathBuf>) -> usize {
+    let mut skipped = 0;
+    let mut seen: HashSet<_> = queue.iter().map(|entry| entry.path().to_owned()).collect();
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        match path.metadata() {
+            Ok(meta) if meta.is_dir() => queue.push(Queued::Folder(path)),
+            Ok(meta) if meta.is_file() && Format::from_path(&path).is_some() => {
+                queue.push(Queued::File(Input::single(path), None));
+            }
+            _ => skipped += 1,
+        }
+    }
+    skipped
+}
+
+type Job = (Input, Mode);
+
+fn prepare(queue: Vec<Queued>, mode: Mode, recursive: bool) -> (Vec<Job>, Vec<Value>) {
+    let mut jobs = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in queue {
+        match entry {
+            Queued::Folder(path) => {
+                let (files, problems) = scan(&path, recursive);
+                errors.extend(problems);
+                jobs.extend(
+                    files
+                        .into_iter()
+                        .filter(|input| seen.insert((input.path.clone(), mode)))
+                        .map(|input| (input, mode)),
+                );
+            }
+            Queued::File(input, selected_mode) => {
+                let selected_mode = selected_mode.unwrap_or(mode);
+                if seen.insert((input.path.clone(), selected_mode)) {
+                    jobs.push((input, selected_mode));
+                }
+            }
+        }
+    }
+    (jobs, errors)
 }
 
 fn scan(root: &Path, recursive: bool) -> (Vec<Input>, Vec<Value>) {
@@ -133,7 +213,7 @@ fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value
     let path = &input.path;
     let format = Format::from_path(path).context("请选择 PNG、JPEG 或 WebP 图片")?;
     ensure!(
-        path.is_file() && path.metadata()?.len() <= 128 * 1024 * 1024,
+        path.is_file() && path.metadata()?.len() <= codec::MAX_INPUT_BYTES as u64,
         "请选择不超过 128 MiB 的图片文件"
     );
     let bytes = fs::read(path)?;
@@ -153,11 +233,7 @@ fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value
         preview.write_all(&result.bytes)?;
         preview.keep()?.1
     };
-    let mode_name = match mode {
-        Mode::Smart => "智能压缩",
-        Mode::Lossless => "像素无损",
-        Mode::Compact => "小体积",
-    };
+    let mode_name = mode_label(mode);
     let row = json!({"name":input.label(),"w":result.width,"h":result.height,
         "ow":result.width,"oh":result.height,"saved":saved,"mode":mode_name,"format":format.name(),
         "before":bytes.len(),"after":result.bytes.len(),"method":result.method,"dest":dest.to_string_lossy()});
@@ -166,9 +242,13 @@ fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value
 
 enum Msg {
     Pick,
-    PickFolder,
+    Service(bool),
+    Start,
+    ClearQueue,
+    ClearHistory,
+    Remove(usize),
     Recursive(bool),
-    Scanned(Vec<Input>, Vec<Value>, Mode),
+    Prepared(Vec<Job>, Vec<Value>),
     Add(Vec<PathBuf>),
     Open(usize),
     Retry(usize, Mode),
@@ -197,7 +277,7 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
     let proxy = events.create_proxy();
     let drag = proxy.clone();
     let worker = proxy.clone();
-    let (tx, rx) = mpsc::channel::<(Input, Mode)>();
+    let (tx, rx) = mpsc::channel::<Job>();
     let mut previews = Some(
         tempfile::Builder::new()
             .prefix("cover-preview-")
@@ -260,7 +340,11 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
             let msg = match req.body().as_str() {
                 "ready" => Msg::Add(start.clone()),
                 "pick" => Msg::Pick,
-                "directory" => Msg::PickFolder,
+                "service-on" => Msg::Service(true),
+                "service-off" => Msg::Service(false),
+                "start" => Msg::Start,
+                "clear-queue" => Msg::ClearQueue,
+                "clear-history" => Msg::ClearHistory,
                 "recursive" => Msg::Recursive(true),
                 "flat" => Msg::Recursive(false),
                 "lossless" => Msg::Mode(Mode::Lossless),
@@ -269,6 +353,9 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 s => {
                     if let Some(id) = s.strip_prefix("open:").and_then(|x| x.parse().ok()) {
                         Msg::Open(id)
+                    } else if let Some(id) = s.strip_prefix("remove:").and_then(|x| x.parse().ok())
+                    {
+                        Msg::Remove(id)
                     } else if let Some(id) = s.strip_prefix("smart:").and_then(|x| x.parse().ok()) {
                         Msg::Retry(id, Mode::Smart)
                     } else if let Some(id) = s.strip_prefix("compact:").and_then(|x| x.parse().ok())
@@ -282,20 +369,31 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
             let _ = proxy.send_event(msg);
         })
         .build(&window)?;
-    let scanner = events.create_proxy();
+    let background = events.create_proxy();
     let mut originals: Vec<Input> = vec![];
+    let mut queue = Vec::new();
     let mut recursive = true;
     let mut mode = Mode::Smart;
     let mut pending = 0usize;
+    let mut service: Option<service::Service> = None;
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         let _keep_alive = (&window, &ctx);
         let send = |data: Value| {
             let _ = view.evaluate_script(&format!("receive({data})"));
         };
-        let mut job_mode = mode;
-        let mut jobs = Vec::new();
-        let items = match event {
+        let show_queue = |queue: &[Queued], skipped: usize| {
+            let rows: Vec<_> = queue.iter().map(|entry| {
+                let path = entry.path();
+                json!({
+                    "name": path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(),
+                    "path": path.to_string_lossy(),
+                    "kind": entry.kind(),
+                })
+            }).collect();
+            send(json!({"queue":rows,"skipped":skipped}));
+        };
+        match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -308,10 +406,27 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                         .show()
                         == rfd::MessageDialogResult::Yes
                 {
+                    if let Some(server) = service.take() {
+                        server.stop();
+                    }
                     drop(previews.take());
                     *flow = ControlFlow::Exit;
                 }
                 return;
+            }
+            Event::UserEvent(Msg::Service(enabled)) => {
+                if enabled && service.is_none() {
+                    match service::Service::start() {
+                        Ok(server) => service = Some(server),
+                        Err(error) => {
+                            send(json!({"service":{"error":format!("{error:#}")}}));
+                            return;
+                        }
+                    }
+                } else if !enabled && let Some(server) = service.take() {
+                    server.stop();
+                }
+                send(json!({"service":{"url":service.as_ref().map(service::Service::url)}}));
             }
             Event::UserEvent(Msg::Mode(v)) => {
                 mode = v;
@@ -321,36 +436,76 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 recursive = v;
                 return;
             }
-            Event::UserEvent(Msg::PickFolder) => rfd::FileDialog::new()
-                .set_parent(&window)
-                .set_title("选择包含 PNG 图片的文件夹")
-                .pick_folder()
-                .into_iter()
-                .collect(),
-            Event::UserEvent(Msg::Scanned(files, errors, m)) => {
-                pending = pending.saturating_sub(1);
-                job_mode = m;
-                jobs = files;
-                for err in errors {
-                    send(json!({"item":err,"pending":pending+jobs.len()}));
+            Event::UserEvent(Msg::Pick) => match picker::pick(&window) {
+                Ok(paths) if !paths.is_empty() => {
+                    let _ = background.send_event(Msg::Add(paths));
                 }
-                vec![]
+                Ok(_) => {}
+                Err(error) => {
+                    rfd::MessageDialog::new()
+                        .set_parent(&window)
+                        .set_title("无法选择图片或文件夹")
+                        .set_description(error.to_string())
+                        .set_level(rfd::MessageLevel::Error)
+                        .show();
+                }
+            },
+            Event::UserEvent(Msg::Add(paths)) => {
+                let skipped = stage_paths(&mut queue, paths);
+                show_queue(&queue, skipped);
             }
-            Event::UserEvent(Msg::Pick) => rfd::FileDialog::new()
-                .set_parent(&window)
-                .set_title("选择图片，可多选")
-                .add_filter("支持的图片", Format::EXTENSIONS)
-                .pick_files()
-                .unwrap_or_default(),
-            Event::UserEvent(Msg::Add(files)) => files,
+            Event::UserEvent(Msg::Remove(id)) => {
+                if id < queue.len() {
+                    queue.remove(id);
+                    show_queue(&queue, 0);
+                }
+            }
+            Event::UserEvent(Msg::ClearQueue) => {
+                queue.clear();
+                show_queue(&queue, 0);
+            }
+            Event::UserEvent(Msg::ClearHistory) if pending == 0 => {
+                originals.clear();
+                let history = std::mem::take(&mut *paths.write().unwrap());
+                if let Some(dir) = &previews {
+                    clear_previews(&history, dir.path());
+                }
+                send(json!({"cleared":true}));
+            }
+            Event::UserEvent(Msg::Start) if pending == 0 && !queue.is_empty() => {
+                let selected = std::mem::take(&mut queue);
+                pending = 1;
+                show_queue(&queue, 0);
+                send(json!({"pending":pending,"scanning":true}));
+                let sender = background.clone();
+                thread::spawn(move || {
+                    let (jobs, errors) = prepare(selected, mode, recursive);
+                    let _ = sender.send_event(Msg::Prepared(jobs, errors));
+                });
+            }
+            Event::UserEvent(Msg::Prepared(jobs, errors)) => {
+                pending = pending.saturating_sub(1);
+                for job in jobs {
+                    if tx.send(job).is_ok() {
+                        pending += 1;
+                    }
+                }
+                for err in errors {
+                    send(json!({"item":err,"pending":pending}));
+                }
+                send(json!({"pending":pending,"scanning":false}));
+            }
             Event::UserEvent(Msg::Retry(id, retry_mode)) => {
-                job_mode = retry_mode;
                 // The original always occupies the even slot before a preview.
                 if id % 2 != 1 {
                     return;
                 }
-                jobs.extend(originals.get(id / 2).cloned());
-                vec![]
+                if let Some(input) = originals.get(id / 2)
+                    && !queue.iter().any(|entry| matches!(entry, Queued::File(other, Some(mode)) if other.path == input.path && *mode == retry_mode))
+                {
+                    queue.push(Queued::File(input.clone(), Some(retry_mode)));
+                    show_queue(&queue, 0);
+                }
             }
             Event::UserEvent(Msg::Open(id)) => {
                 if let Some(path) = paths.read().unwrap().get(id).and_then(|p| p.parent()) {
@@ -377,28 +532,17 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 return;
             }
             _ => return,
-        };
-        let mut scanning = false;
-        for path in items {
-            if path.is_dir() {
-                pending += 1;
-                scanning = true;
-                let sender = scanner.clone();
-                thread::spawn(move || {
-                    let (files, errors) = scan(&path, recursive);
-                    let _ = sender.send_event(Msg::Scanned(files, errors, job_mode));
-                });
-            } else {
-                jobs.push(Input::single(path));
-            }
         }
-        for file in jobs {
-            if tx.send((file, job_mode)).is_ok() {
-                pending += 1;
-            }
-        }
-        send(json!({"pending":pending,"scanning":scanning}));
     })
+}
+
+fn clear_previews(history: &[PathBuf], preview_dir: &Path) {
+    // Every output follows its original. Saved files outside our private temp directory stay.
+    for path in history.iter().skip(1).step_by(2) {
+        if path.parent() == Some(preview_dir) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -486,6 +630,29 @@ mod tests {
         let (files, errors) = scan(root.path(), true);
         assert!(files.is_empty());
         assert_eq!(errors.len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn clearing_history_removes_only_temporary_outputs() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let temp = tempfile::tempdir()?;
+        let original = src.path().join("input.png");
+        let output = src.path().join("output.png");
+        let preview = temp.path().join("preview.png");
+        for path in [&original, &output, &preview] {
+            fs::write(path, b"image")?;
+        }
+        clear_previews(
+            &[
+                original.clone(),
+                output.clone(),
+                original.clone(),
+                preview.clone(),
+            ],
+            temp.path(),
+        );
+        assert!(!preview.exists());
+        assert!(original.exists() && output.exists());
         Ok(())
     }
     #[test]

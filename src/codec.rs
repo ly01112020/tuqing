@@ -1,10 +1,12 @@
 use anyhow::{Result, ensure};
 use flate2 as _; // Use zlib-rs for the PNG encoder.
 use imagequant::RGBA;
-use png::{ColorType, Compression, Decoder, Encoder, FilterType, Transformations};
-use std::path::Path;
+use png::{BitDepth, ColorType, Compression, Decoder, Encoder, FilterType, Transformations};
+use std::{collections::HashMap, path::Path};
 
 mod jpeg_webp;
+
+pub const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum Format {
@@ -14,10 +16,11 @@ pub enum Format {
 }
 
 impl Format {
-    pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
-
     pub fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?;
+        Self::from_extension(path.extension()?.to_str()?)
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
         if ext.eq_ignore_ascii_case("png") {
             Some(Self::Png)
         } else if ["jpg", "jpeg"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
@@ -46,7 +49,7 @@ impl Format {
     }
 }
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub enum Mode {
     Smart,
     Compact,
@@ -93,6 +96,7 @@ struct Picture {
     h: u32,
     pixels: Vec<RGBA>,
     opaque: bool,
+    grayscale: bool,
     info: png::Info<'static>,
 }
 
@@ -101,6 +105,10 @@ fn decode(bytes: &[u8]) -> Result<Picture> {
     dec.set_transformations(Transformations::EXPAND);
     let mut r = dec.read_info()?;
     let src = r.info();
+    let grayscale = matches!(
+        src.color_type,
+        ColorType::Grayscale | ColorType::GrayscaleAlpha
+    );
     ensure!(src.animation_control.is_none(), "动图已跳过，避免丢帧");
     ensure!(
         src.bit_depth != png::BitDepth::Sixteen,
@@ -131,6 +139,7 @@ fn decode(bytes: &[u8]) -> Result<Picture> {
         h: frame.height,
         pixels,
         opaque,
+        grayscale,
         info,
     })
 }
@@ -139,20 +148,47 @@ impl Picture {
     fn encode(&self, data: &[u8], palette: Option<&[RGBA]>) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         {
+            let packed;
+            let mut data = data;
             let mut enc = Encoder::with_info(&mut bytes, self.info.clone())?;
             enc.set_compression(Compression::Default);
             if let Some(pal) = palette {
                 enc.set_color(ColorType::Indexed);
+                let depth = match pal.len() {
+                    1..=2 => BitDepth::One,
+                    3..=4 => BitDepth::Two,
+                    5..=16 => BitDepth::Four,
+                    _ => BitDepth::Eight,
+                };
+                enc.set_depth(depth);
+                if depth != BitDepth::Eight {
+                    // PNG starts each scanline on a byte boundary, high bits first.
+                    let bits = depth as usize;
+                    let stride = (self.w as usize * bits).div_ceil(8);
+                    let mut pixels = vec![0; stride * self.h as usize];
+                    for (row, dst) in data
+                        .chunks_exact(self.w as usize)
+                        .zip(pixels.chunks_exact_mut(stride))
+                    {
+                        for (x, index) in row.iter().enumerate() {
+                            let bit = x * bits;
+                            dst[bit / 8] |= index << (8 - bits - bit % 8);
+                        }
+                    }
+                    packed = pixels;
+                    data = &packed;
+                }
                 enc.set_filter(FilterType::NoFilter);
                 enc.set_palette(pal.iter().flat_map(|p| [p.r, p.g, p.b]).collect::<Vec<_>>());
                 if let Some(k) = pal.iter().rposition(|p| p.a != 255) {
                     enc.set_trns(pal[..=k].iter().map(|p| p.a).collect::<Vec<_>>());
                 }
             } else {
-                enc.set_color(if self.opaque {
-                    ColorType::Rgb
-                } else {
-                    ColorType::Rgba
+                enc.set_color(match (self.grayscale, self.opaque) {
+                    (true, true) => ColorType::Grayscale,
+                    (true, false) => ColorType::GrayscaleAlpha,
+                    (false, true) => ColorType::Rgb,
+                    (false, false) => ColorType::Rgba,
                 });
                 enc.set_filter(FilterType::Paeth);
             }
@@ -162,6 +198,30 @@ impl Picture {
         }
         Ok(bytes)
     }
+    // Keep distinct RGBA values, even the RGB under fully transparent pixels.
+    fn exact_palette(&self) -> Result<Option<Vec<u8>>> {
+        if self.grayscale {
+            return Ok(None);
+        }
+        let mut colors = HashMap::new();
+        let mut palette = Vec::new();
+        let mut indices = Vec::new();
+        for &pixel in &self.pixels {
+            if let Some(&i) = colors.get(&pixel) {
+                indices.push(i);
+            } else {
+                if palette.len() == 256 {
+                    return Ok(None);
+                }
+                let i = palette.len() as u8;
+                colors.insert(pixel, i);
+                palette.push(pixel);
+                indices.push(i);
+            }
+        }
+        self.encode(&indices, Some(&palette)).map(Some)
+    }
+
     fn palette(&self, colors: u32, compact: bool) -> Result<Vec<u8>> {
         let mut attr = imagequant::new();
         attr.set_speed(3)?;
@@ -180,13 +240,16 @@ impl Picture {
     // Quantize residuals against the same reconstructed neighbours as the PNG Paeth filter.
     // The error bound applies per sample, so it cannot accumulate across the scanline.
     fn predict(&self, tol: i32, adjust_alpha: bool) -> Result<Vec<u8>> {
-        let n = if self.opaque { 3 } else { 4 };
+        let channels = if self.grayscale { 1 } else { 3 };
+        let n = channels + usize::from(!self.opaque);
         let stride = self.w as usize * n;
         let mut data: Vec<u8> = Vec::with_capacity(n * self.pixels.len());
         for p in &self.pixels {
-            for (ch, &v) in [p.r, p.g, p.b, p.a][..n].iter().enumerate() {
+            for ch in 0..n {
+                let alpha = ch == channels;
+                let v = if alpha { p.a } else { [p.r, p.g, p.b][ch] };
                 let i = data.len();
-                if (ch == 3 && !adjust_alpha) || v == 0 || v == 255 || tol == 0 {
+                if (alpha && !adjust_alpha) || v == 0 || v == 255 || tol == 0 {
                     data.push(v);
                     continue;
                 }
@@ -213,7 +276,7 @@ impl Picture {
                     c
                 };
                 let delta = v as i32 - pred;
-                let tol = if ch == 3 {
+                let tol = if alpha {
                     1
                 } else if adjust_alpha && p.a < 150 {
                     6
@@ -231,22 +294,56 @@ impl Picture {
 
 impl Picture {
     fn compress(&self, size: usize, mode: Mode) -> Result<(Vec<u8>, &'static str)> {
-        if mode == Mode::Compact {
-            return Ok((
-                self.palette(176, true)
-                    .or_else(|_| self.palette(256, true))?,
-                "小体积调色板",
-            ));
-        }
-        if mode == Mode::Lossless {
-            return Ok((self.predict(0, false)?, "像素无损"));
-        }
+        let indexed = self.exact_palette()?;
         let target = size * 2 / 5;
+        // Few-colour art and smooth gradients often compress better without dithering.
+        let mut exact = None;
+        if mode == Mode::Lossless
+            || indexed.is_some()
+            || self.grayscale
+            || size < self.pixels.len() / 4
+        {
+            let direct = self.predict(0, false)?;
+            let candidate = match indexed {
+                Some(indexed) if indexed.len() < direct.len() => (indexed, "无损调色板"),
+                _ => (direct, "像素无损"),
+            };
+            if mode == Mode::Lossless || candidate.0.len() <= target {
+                return Ok(candidate);
+            }
+            exact = Some(candidate);
+        }
+        if mode == Mode::Compact {
+            let mut best = exact;
+            if !self.grayscale {
+                let palette = self
+                    .palette(176, true)
+                    .or_else(|_| self.palette(256, true))?;
+                if palette.len() < size && best.is_none() {
+                    return Ok((palette, "小体积调色板"));
+                }
+                if best.as_ref().is_none_or(|(v, _)| palette.len() < v.len()) {
+                    best = Some((palette, "小体积调色板"));
+                }
+            }
+            let predicted = self.predict(3, false)?;
+            return Ok(match best {
+                Some(candidate) if candidate.0.len() <= predicted.len() => candidate,
+                _ => (predicted, "真彩压缩"),
+            });
+        }
         let mut best = (self.predict(1, false)?, "精细压缩");
+        if let Some(candidate) = exact
+            && candidate.0.len() <= best.0.len()
+        {
+            best = candidate;
+        }
         if best.0.len() <= target {
             return Ok(best);
         }
-        if let Ok(indexed) = self.palette(256, false) {
+        if !self.grayscale
+            && let Ok(indexed) = self.palette(256, false)
+        {
             if indexed.len() < best.0.len() {
                 best = (indexed, "智能调色板");
             }
@@ -291,6 +388,7 @@ mod tests {
             h: 64,
             info: png::Info::with_size(64, 64),
             opaque: false,
+            grayscale: false,
             pixels,
         }
     }
@@ -322,6 +420,73 @@ mod tests {
         let img = decode(&data).unwrap();
         assert_eq!((img.w, img.h, img.opaque), (64, 64, false));
     }
+    #[test]
+    fn packed_palette_round_trip_on_odd_widths() -> Result<()> {
+        for count in [1, 2, 3, 5, 16, 17, 256] {
+            let image = Picture {
+                w: 37,
+                h: 11,
+                pixels: (0..37 * 11)
+                    .map(|i| {
+                        let n = (i % count) as u8;
+                        RGBA::new(n, 87, 255 - n, n)
+                    })
+                    .collect(),
+                opaque: false,
+                grayscale: false,
+                info: png::Info::with_size(37, 11),
+            };
+            let output = image.exact_palette()?.unwrap();
+            assert_eq!(decode(&output)?.pixels, image.pixels);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_mode_avoids_expanding_smooth_gradients() -> Result<()> {
+        let gradient = Picture {
+            w: 512,
+            h: 256,
+            opaque: false,
+            grayscale: false,
+            info: png::Info::with_size(512, 256),
+            pixels: (0..256)
+                .flat_map(|y| {
+                    (0..512).map(move |x| {
+                        RGBA::new((x / 2) as u8, (y / 3) as u8, 120, ((2 * y + x) / 4) as u8)
+                    })
+                })
+                .collect(),
+        };
+        let direct = gradient.predict(0, false)?;
+        let (compact, _) = gradient.compress(direct.len(), Mode::Compact)?;
+        assert!(compact.len() <= direct.len());
+        let output = decode(&compact)?;
+        assert!(
+            gradient
+                .pixels
+                .iter()
+                .zip(output.pixels)
+                .all(|(p, q)| p.a == q.a)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grayscale_alpha_keeps_two_channels() -> Result<()> {
+        let mut src = fixture();
+        src.grayscale = true;
+        for p in &mut src.pixels {
+            p.g = p.r;
+            p.b = p.r;
+        }
+        let out = src.compress(10000, Mode::Lossless)?.0;
+        let check = decode(&out)?;
+        assert!(check.grayscale && !check.opaque);
+        assert_eq!(src.pixels, check.pixels);
+        Ok(())
+    }
+
     #[test]
     fn rejects_invalid_data() {
         assert!(decode(b"broken").is_err());

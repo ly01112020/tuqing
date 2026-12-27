@@ -1,6 +1,6 @@
 [package]
 name = "tuqing"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "便捷图片压缩工具"
@@ -8,9 +8,11 @@ repository = "https://github.com/ly01112020/tuqing"
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 flate2 = { version = "1.1", features = ["zlib-rs"] }
+if-addrs = "0.16"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "webp"] }
-image-webp = "0.2.5"
+libwebp-sys = "0.14.5"
 imagequant = "4.4.1"
 jpeg-encoder = "0.7.1"
 png = "0.17.16"
@@ -18,7 +20,13 @@ rfd = "0.16"
 serde_json = "1"
 tempfile = "3.27"
 tao = "0.35.2"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
+windows = { version = "0.61.3", features = ["Win32_System_Com", "Win32_UI_Shell_Common"] }
+windows-core = "0.61.2"
 wry = "0.55.1"
+
+[dev-dependencies]
+image-webp = "0.2.5"
 
 [profile.release]
 strip = true

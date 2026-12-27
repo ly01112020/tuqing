@@ -14,7 +14,40 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("rc.exe"));
     let script = out.join("yangmei.rc");
     let resource = out.join("yangmei.res");
-    fs::write(&script, "101 ICON \"assets/yangmei.ico\"\r\n").unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let fields = version.replace('.', ",");
+    fs::write(
+        &script,
+        format!(
+            r#"
+#pragma code_page(65001)
+101 ICON "assets/yangmei.ico"
+1 VERSIONINFO
+FILEVERSION {fields},0
+PRODUCTVERSION {fields},0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "FileDescription", "图轻"
+            VALUE "FileVersion", "{version}"
+            VALUE "OriginalFilename", "tuqing.exe"
+            VALUE "ProductName", "图轻"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
+"#
+        ),
+    )
+    .unwrap();
     let result = Command::new(rc)
         .args(["/nologo", "/fo"])
         .arg(&resource)
