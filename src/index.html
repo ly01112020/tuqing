@@ -9,6 +9,71 @@
 body{margin:0}button,select{font:inherit;color:inherit;background:white;cursor:pointer;border:1px solid #dfe5ee;border-radius:9px;padding:9px 14px;white-space:nowrap}
 button:hover,select:hover{border-color:#95b3ff;color:var(--blue)}button:active{transform:translateY(1px)}
 button:focus-visible,select:focus-visible,#stage:focus-visible{outline:3px solid #88b8ff}
+select {
+  min-inline-size: 208px;
+  min-block-size: 39px;
+  padding: 8px 12px;
+  color: #233d73;
+  font-weight: 600;
+  background: linear-gradient(180deg, #fff, #eff4ff);
+  border-color: #c6d5f3;
+  border-radius: 11px;
+  box-shadow: 0 2px 4px #243e7912;
+  transition: border-color .16s, box-shadow .16s;
+}
+select:hover, select:focus-visible {
+  border-color: #789cff;
+  box-shadow: 0 2px 7px #315ac820;
+}
+select:focus-visible { outline-offset: 2px }
+@supports (appearance: base-select) {
+  select, select::picker(select) { appearance: base-select }
+  select { column-gap: 14px; align-items: center }
+  select:open { border-color: #789cff; color: var(--blue) }
+  select::picker-icon {
+    content: "";
+    inline-size: 7px;
+    block-size: 7px;
+    border: solid var(--blue);
+    border-width: 0 1.5px 1.5px 0;
+    margin: -4px 2px 0 auto;
+    rotate: 45deg;
+    transition: rotate .16s;
+  }
+  select:open::picker-icon { rotate: 225deg; margin-block-start: 4px }
+  select::picker(select) {
+    min-inline-size: anchor-size(width);
+    margin-block: 6px;
+    padding: 5px;
+    color: #273b60;
+    background: #fff;
+    border: 1px solid #d5e0f5;
+    border-radius: 13px;
+    box-shadow: 0 9px 24px #1e397228, 0 2px 5px #1e397216;
+  }
+  select option {
+    min-block-size: 38px;
+    padding: 7px 10px;
+    gap: 12px;
+    border-radius: 8px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  select option:checked { color: #1747c7; background: #eaf1ff; font-weight: 600 }
+  select option:not(:disabled):hover,
+  select option:focus-visible { background: #dee9ff }
+  select option:focus-visible { outline: 2px solid #789cff; outline-offset: -2px }
+  select option:disabled { color: #818da4; cursor: default }
+  select option::checkmark {
+    order: 1;
+    margin-inline-start: auto;
+    color: #245bec;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  select { transition: none }
+  select::picker-icon { transition: none }
+}
 [hidden]{display:none!important}
 main{width:min(1460px,96%);margin:auto;height:100dvh;display:flex;flex-direction:column;padding:17px 0;gap:14px}
 header,.flex,.tools,footer,.title{display:flex;align-items:center;gap:10px}
@@ -79,7 +144,7 @@ footer{justify-content:space-between;flex-wrap:wrap}footer button{padding:6px 11
 button:disabled{opacity:.42;cursor:default}
 #notice{font-size:12px;color:var(--grey)}
 @media(max-width:1030px){#summary{display:none}.card{gap:8px}.file img{width:52px;height:47px}.stat strong{font-size:14px}.act{gap:4px}.act button{padding:8px}.file{gap:8px}}
-@media(max-width:875px){.act{flex-direction:column-reverse}.act .link{padding:2px}.file img{width:44px;height:44px}#controls{gap:6px}#controls button,#controls select{padding:9px 10px}.panel{padding:11px}.card{gap:5px}.viewing .card{padding:7px}.tools{gap:2px}#controls label{font-size:12px}}
+@media(max-width:875px){.act{flex-direction:column-reverse}.act .link{padding:2px}.file img{width:44px;height:44px}#controls{gap:6px}#controls button{padding:9px 10px}.panel{padding:11px}.card{gap:5px}.viewing .card{padding:7px}.tools{gap:2px}#controls label{font-size:12px}}
 @media(max-width:720px){.card{grid-template-columns:1fr 16px 1fr 95px}.file{grid-column:1/4}.act{grid-row:1;grid-column:4}.file img{width:60px}.card .gain{justify-self:end}.error{display:block}#controls{flex-wrap:wrap;margin-left:0}#head{flex-wrap:wrap}#list{max-height:60vh}.viewing #list{max-height:none}}
 @media(max-width:930px){#summary{display:none}.panel{padding:12px}.tools button{padding:7px}.title{gap:7px}main{gap:9px}}
 @media(max-width:720px){main{height:auto;min-height:100dvh}header,.title{flex-wrap:wrap}#space{height:56vh;flex:none}.tools{margin-left:0}#list{max-width:96vw}#hint{width:100%}.tag{padding:4px 8px;font-size:11px}.tag strong{font-size:12px}}
@@ -274,7 +339,10 @@ stage.onkeydown=e=>{if(e.key==='ArrowRight'||e.key==='ArrowLeft'){split(cut+(e.k
 function showOriginal(on){peek=on;stage.classList.toggle('peek',on);split(cut)}
 $('hold').onpointerdown=e=>{$('hold').setPointerCapture(e.pointerId);showOriginal(true)};
 $('hold').onlostpointercapture=window.onblur=()=>showOriginal(false);
-window.onkeydown=e=>{if(e.key==='Escape')back();if(row&&e.code==='Space'&&e.target.tagName!=='SELECT'){e.preventDefault();showOriginal(true)}};
+window.onkeydown=e=>{
+  if(e.key==='Escape' && !(CSS.supports('selector(select:open)') && document.querySelector('select:open')))back();
+  if(row&&e.code==='Space'&&!e.target.closest('select')){e.preventDefault();showOriginal(true)}
+};
 window.onkeyup=e=>{if(e.code==='Space')showOriginal(false)};
 $('clean').onclick=()=>$('clean').textContent=stage.classList.toggle('clean')?'显示标注':'隐藏标注';
 document.querySelectorAll('.bg').forEach(b=>b.onclick=()=>{document.querySelector('.sel').classList.remove('sel');b.classList.add('sel');stage.style.setProperty('--bg',b.style.background)});
