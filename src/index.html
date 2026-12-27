@@ -11,11 +11,11 @@ button:hover,select:hover{border-color:#95b3ff;color:var(--blue)}button:active{t
 button:focus-visible,select:focus-visible,#stage:focus-visible{outline:3px solid #88b8ff}
 select {
   min-inline-size: 208px;
-  min-block-size: 39px;
+  min-block-size: 40px;
   padding: 8px 12px;
   color: #233d73;
   font-weight: 600;
-  background: linear-gradient(180deg, #fff, #eff4ff);
+  background: #f7faff;
   border-color: #c6d5f3;
   border-radius: 11px;
   box-shadow: 0 2px 4px #243e7912;
@@ -64,11 +64,7 @@ select:focus-visible { outline-offset: 2px }
   select option:focus-visible { background: #dee9ff }
   select option:focus-visible { outline: 2px solid #789cff; outline-offset: -2px }
   select option:disabled { color: #818da4; cursor: default }
-  select option::checkmark {
-    order: 1;
-    margin-inline-start: auto;
-    color: #245bec;
-  }
+  select option::checkmark { display: none }
 }
 @media (prefers-reduced-motion: reduce) {
   select { transition: none }
@@ -83,7 +79,7 @@ small,#details,#status,#hint,footer{font-size:12px;color:var(--grey)}
 .end{margin-left:auto}.primary{color:white;background:var(--blue);border-color:var(--blue);font-weight:bold;padding:10px 19px}
 .primary:hover{background:#154bdc;color:white}
 .panel{display:flex;flex-direction:column;flex:1;min-height:0;background:white;box-shadow:0 3px 12px #253c6810;border:1px solid #e3e8f1;border-radius:18px;padding:15px 19px;gap:12px}
-#empty{display:grid;place-items:center;flex:1;border:2px dashed #c3d3ee;border-radius:14px;text-align:center;background:linear-gradient(160deg,#fcfdff,#f0f5ff);cursor:pointer}
+#empty{display:grid;place-items:center;flex:1;border:2px dashed #c3d3ee;border-radius:14px;text-align:center;background:#f6f9ff;cursor:pointer}
 #empty p{color:var(--grey);line-height:2;margin:7px 0 18px}
 #empty h2{font-size:21px}#empty svg{margin-bottom:20px}
 #viewer{display:flex;flex-direction:column;flex:1;min-height:0;gap:11px}
@@ -114,6 +110,11 @@ footer{justify-content:space-between;flex-wrap:wrap}footer button{padding:6px 11
 #dir{color:var(--blue);border-color:#b8caff;background:#f7faff;font-weight:600}
 #dir:hover{background:#e8efff}
 #empty .flex{justify-content:center}
+#controls button, #empty .flex button {
+  inline-size: 112px;
+  block-size: 40px;
+  padding: 0 10px;
+}
 #list{overflow:auto;min-height:0;flex:1;scrollbar-gutter:stable}
 #head{display:flex;align-items:center;gap:12px;padding:2px 0 11px;border-bottom:1px solid #e8edf5}
 #head h2{flex-shrink:0}#status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -144,7 +145,7 @@ footer{justify-content:space-between;flex-wrap:wrap}footer button{padding:6px 11
 button:disabled{opacity:.42;cursor:default}
 #notice{font-size:12px;color:var(--grey)}
 @media(max-width:1030px){#summary{display:none}.card{gap:8px}.file img{width:52px;height:47px}.stat strong{font-size:14px}.act{gap:4px}.act button{padding:8px}.file{gap:8px}}
-@media(max-width:875px){.act{flex-direction:column-reverse}.act .link{padding:2px}.file img{width:44px;height:44px}#controls{gap:6px}#controls button{padding:9px 10px}.panel{padding:11px}.card{gap:5px}.viewing .card{padding:7px}.tools{gap:2px}#controls label{font-size:12px}}
+@media(max-width:875px){.act{flex-direction:column-reverse}.act .link{padding:2px}.file img{width:44px;height:44px}#controls{gap:6px}.panel{padding:11px}.card{gap:5px}.viewing .card{padding:7px}.tools{gap:2px}#controls label{font-size:12px}}
 @media(max-width:720px){.card{grid-template-columns:1fr 16px 1fr 95px}.file{grid-column:1/4}.act{grid-row:1;grid-column:4}.file img{width:60px}.card .gain{justify-self:end}.error{display:block}#controls{flex-wrap:wrap;margin-left:0}#head{flex-wrap:wrap}#list{max-height:60vh}.viewing #list{max-height:none}}
 @media(max-width:930px){#summary{display:none}.panel{padding:12px}.tools button{padding:7px}.title{gap:7px}main{gap:9px}}
 @media(max-width:720px){main{height:auto;min-height:100dvh}header,.title{flex-wrap:wrap}#space{height:56vh;flex:none}.tools{margin-left:0}#list{max-width:96vw}#hint{width:100%}.tag{padding:4px 8px;font-size:11px}.tag strong{font-size:12px}}
