@@ -1,0 +1,22 @@
+[package]
+name = "tuqing"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "便捷图片压缩工具"
+repository = "https://github.com/ly01112020/tuqing"
+
+[dependencies]
+anyhow = "1"
+flate2 = { version = "1.1", features = ["zlib-rs"] }
+imagequant = "4.4.1"
+png = "0.17.16"
+rfd = "0.16"
+serde_json = "1"
+tempfile = "3.27"
+tao = "0.35.2"
+wry = "0.55.1"
+
+[profile.release]
+strip = true
+
