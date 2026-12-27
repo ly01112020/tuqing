@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 mod codec;
-use codec::Mode;
+use codec::{Format, Mode};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -81,11 +81,7 @@ fn scan(root: &Path, recursive: bool) -> (Vec<Input>, Vec<Value>) {
                 if recursive && path.file_name().is_some_and(|s| s != "已压缩") {
                     dirs.push(path);
                 }
-            } else if meta.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("png"))
-            {
+            } else if meta.is_file() && Format::from_path(&path).is_some() {
                 files.push(Input {
                     path,
                     root: Some(root.to_owned()),
@@ -95,7 +91,7 @@ fn scan(root: &Path, recursive: bool) -> (Vec<Input>, Vec<Value>) {
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     if files.is_empty() && errors.is_empty() {
-        errors.push(json!({"name":root,"error":"未找到 PNG 图片，请检查文件类型和子目录选项"}));
+        errors.push(json!({"name":root,"error":"未找到 PNG、JPEG 或 WebP 图片，请检查文件类型和子目录选项"}));
     }
     (files, errors)
 }
@@ -105,11 +101,16 @@ fn save(input: &Input, bytes: &[u8]) -> Result<PathBuf> {
     let dir = input.output_dir()?;
     fs::create_dir_all(&dir)?;
     let stem = path.file_stem().context("文件名为空")?.to_string_lossy();
+    let ext = path
+        .extension()
+        .context("文件缺少扩展名")?
+        .to_ascii_lowercase();
+    let ext = ext.to_string_lossy();
     for i in 1..=9999 {
         let name = if i == 1 {
-            format!("{stem}.png")
+            format!("{stem}.{ext}")
         } else {
-            format!("{stem} ({i}).png")
+            format!("{stem} ({i}).{ext}")
         };
         let dest = dir.join(name);
         match fs::File::create_new(&dest) {
@@ -130,32 +131,26 @@ fn save(input: &Input, bytes: &[u8]) -> Result<PathBuf> {
 
 fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value, PathBuf)> {
     let path = &input.path;
-    ensure!(
-        path.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("png")),
-        "仅支持静态 PNG"
-    );
+    let format = Format::from_path(path).context("请选择 PNG、JPEG 或 WebP 图片")?;
     ensure!(
         path.is_file() && path.metadata()?.len() <= 128 * 1024 * 1024,
-        "请选择不超过 128 MB 的 PNG 文件"
+        "请选择不超过 128 MiB 的图片文件"
     );
     let bytes = fs::read(path)?;
-    let image =
-        codec::decode(&bytes).context("无法读取 PNG，请检查文件是否损坏或使用了不支持的格式")?;
-    let (out, tech) = image.compress(bytes.len(), mode)?;
-    let saved = out.len() < bytes.len();
-    let check = codec::decode(&out)?;
-    ensure!((check.w, check.h) == (image.w, image.h), "尺寸校验未通过");
-    ensure!(
-        mode != Mode::Lossless || image.pixels == check.pixels,
-        "无损校验未通过"
-    );
+    let result = codec::compress(&bytes, format, mode)?;
+    let saved = result.bytes.len() < bytes.len();
     let dest = if saved {
-        save(input, &out)?
+        save(input, &result.bytes)?
     } else {
         let dir = previews.context("体积未减小，已保留原图")?;
-        let mut preview = tempfile::Builder::new().suffix(".png").tempfile_in(dir)?;
-        preview.write_all(&out)?;
+        let ext = path
+            .extension()
+            .context("文件缺少扩展名")?
+            .to_string_lossy();
+        let mut preview = tempfile::Builder::new()
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(dir)?;
+        preview.write_all(&result.bytes)?;
         preview.keep()?.1
     };
     let mode_name = match mode {
@@ -163,9 +158,9 @@ fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value
         Mode::Lossless => "像素无损",
         Mode::Compact => "小体积",
     };
-    let row = json!({"name":input.label(),"w":image.w,"h":image.h,
-        "ow":check.w,"oh":check.h,"saved":saved,"mode":mode_name,
-        "before":bytes.len(),"after":out.len(),"method":tech,"dest":dest.to_string_lossy()});
+    let row = json!({"name":input.label(),"w":result.width,"h":result.height,
+        "ow":result.width,"oh":result.height,"saved":saved,"mode":mode_name,"format":format.name(),
+        "before":bytes.len(),"after":result.bytes.len(),"method":result.method,"dest":dest.to_string_lossy()});
     Ok((row, dest))
 }
 
@@ -239,14 +234,20 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 .trim_start_matches('/')
                 .parse::<usize>()
                 .ok();
-            let data = id
-                .and_then(|i| images.read().ok()?.get(i).cloned())
-                .and_then(|path| fs::read(path).ok());
+            let data = id.and_then(|i| {
+                let path = images.read().ok()?.get(i).cloned()?;
+                let format = Format::from_path(&path)?;
+                Some((format.mime(), fs::read(path).ok()?))
+            });
+            let (status, mime, body) = match data {
+                Some((mime, data)) => (200, mime, data),
+                None => (404, "application/octet-stream", Vec::new()),
+            };
             Response::builder()
-                .header("Content-Type", "image/png")
+                .header("Content-Type", mime)
                 .header("Cache-Control", "no-store")
-                .status(if data.is_some() { 200 } else { 404 })
-                .body(Cow::Owned(data.unwrap_or_default()))
+                .status(status)
+                .body(Cow::Owned(body))
                 .unwrap()
         })
         .with_drag_drop_handler(move |event| {
@@ -337,8 +338,8 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
             }
             Event::UserEvent(Msg::Pick) => rfd::FileDialog::new()
                 .set_parent(&window)
-                .set_title("选择 PNG 封面，可多选")
-                .add_filter("PNG 图片", &["png"])
+                .set_title("选择图片，可多选")
+                .add_filter("支持的图片", Format::EXTENSIONS)
                 .pick_files()
                 .unwrap_or_default(),
             Event::UserEvent(Msg::Add(files)) => files,
@@ -449,6 +450,9 @@ mod tests {
         for name in [
             "a.PNG",
             "child/a.PNG",
+            "child/封面.JPG",
+            "child/封面.JPEG",
+            "封面.WebP",
             "child/已压缩/cache.png",
             "已压缩/a.PNG",
             "ignore.txt",
@@ -459,13 +463,21 @@ mod tests {
         }
         let (files, errors) = scan(root, true);
         assert!(errors.is_empty());
-        assert_eq!(files.len(), 2);
-        assert_eq!(scan(root, false).0.len(), 1);
+        assert_eq!(files.len(), 5);
+        assert_eq!(scan(root, false).0.len(), 2);
         let saved = save(&files[0], b"image")?;
         assert_eq!(saved, root.join("已压缩/a (2).png"));
         assert_eq!(save(&files[1], b"image")?, root.join("已压缩/child/a.png"));
+        for (src, dest) in [
+            ("child/封面.JPG", "已压缩/child/封面.jpg"),
+            ("child/封面.JPEG", "已压缩/child/封面.jpeg"),
+            ("封面.WebP", "已压缩/封面.webp"),
+        ] {
+            let input = files.iter().find(|f| f.path == root.join(src)).unwrap();
+            assert_eq!(save(input, b"image")?, root.join(dest));
+        }
         assert_eq!(fs::read(root.join("已压缩/a.PNG"))?, b"keep");
-        assert_eq!(scan(root, true).0.len(), 2);
+        assert_eq!(scan(root, true).0.len(), 5);
         Ok(())
     }
     #[test]
@@ -504,4 +516,3 @@ mod tests {
         Ok(())
     }
 }
-

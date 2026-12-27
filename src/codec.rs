@@ -2,6 +2,49 @@ use anyhow::{Result, ensure};
 use flate2 as _; // Use zlib-rs for the PNG encoder.
 use imagequant::RGBA;
 use png::{ColorType, Compression, Decoder, Encoder, FilterType, Transformations};
+use std::path::Path;
+
+mod jpeg_webp;
+
+#[derive(Copy, Clone, PartialEq)]
+pub enum Format {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl Format {
+    pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        if ext.eq_ignore_ascii_case("png") {
+            Some(Self::Png)
+        } else if ["jpg", "jpeg"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+            Some(Self::Jpeg)
+        } else if ext.eq_ignore_ascii_case("webp") {
+            Some(Self::Webp)
+        } else {
+            None
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+        }
+    }
+}
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum Mode {
@@ -10,15 +53,50 @@ pub enum Mode {
     Lossless,
 }
 
-pub struct Picture {
-    pub w: u32,
-    pub h: u32,
-    pub pixels: Vec<RGBA>,
-    pub opaque: bool,
+pub struct Compressed {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub method: &'static str,
+}
+
+pub fn compress(bytes: &[u8], format: Format, mode: Mode) -> Result<Compressed> {
+    if format != Format::Png {
+        return jpeg_webp::compress(bytes, format, mode);
+    }
+    let image = decode(bytes)?;
+    let (bytes, method) = image.compress(bytes.len(), mode)?;
+    let check = decode(&bytes)?;
+    ensure!((check.w, check.h) == (image.w, image.h), "尺寸校验未通过");
+    ensure!(
+        mode != Mode::Lossless || image.pixels == check.pixels,
+        "无损校验未通过"
+    );
+    Ok(Compressed {
+        bytes,
+        width: image.w,
+        height: image.h,
+        method,
+    })
+}
+
+fn check_dimensions(width: u32, height: u32) -> Result<()> {
+    ensure!(
+        u64::from(width) * u64::from(height) <= 32_000_000,
+        "图片超过 3200 万像素"
+    );
+    Ok(())
+}
+
+struct Picture {
+    w: u32,
+    h: u32,
+    pixels: Vec<RGBA>,
+    opaque: bool,
     info: png::Info<'static>,
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Picture> {
+fn decode(bytes: &[u8]) -> Result<Picture> {
     let mut dec = Decoder::new(bytes);
     dec.set_transformations(Transformations::EXPAND);
     let mut r = dec.read_info()?;
@@ -28,10 +106,7 @@ pub fn decode(bytes: &[u8]) -> Result<Picture> {
         src.bit_depth != png::BitDepth::Sixteen,
         "暂不处理 16 位 PNG"
     );
-    ensure!(
-        u64::from(src.width) * u64::from(src.height) <= 32_000_000,
-        "图片超过 3200 万像素"
-    );
+    check_dimensions(src.width, src.height)?;
     let mut info = png::Info::with_size(src.width, src.height);
     info.srgb = src.srgb;
     info.source_gamma = src.source_gamma;
@@ -155,7 +230,7 @@ impl Picture {
 }
 
 impl Picture {
-    pub fn compress(&self, size: usize, mode: Mode) -> Result<(Vec<u8>, &'static str)> {
+    fn compress(&self, size: usize, mode: Mode) -> Result<(Vec<u8>, &'static str)> {
         if mode == Mode::Compact {
             return Ok((
                 self.palette(176, true)
