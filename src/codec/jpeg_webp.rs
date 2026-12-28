@@ -34,7 +34,7 @@ impl Raster {
                 );
                 Box::new(decoder)
             }
-            Format::Png => unreachable!(),
+            Format::Png | Format::Svg => unreachable!(),
         };
         let (width, height) = decoder.dimensions();
         check_dimensions(width, height)?;

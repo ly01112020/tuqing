@@ -171,7 +171,7 @@ fn scan(root: &Path, recursive: bool) -> (Vec<Input>, Vec<Value>) {
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     if files.is_empty() && errors.is_empty() {
-        errors.push(json!({"name":root,"error":"未找到 PNG、JPEG 或 WebP 图片，请检查文件类型和子目录选项"}));
+        errors.push(json!({"name":root,"error":"未找到 PNG、JPEG、WebP 或 SVG 图片，请检查文件类型和子目录选项"}));
     }
     (files, errors)
 }
@@ -211,7 +211,7 @@ fn save(input: &Input, bytes: &[u8]) -> Result<PathBuf> {
 
 fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value, PathBuf)> {
     let path = &input.path;
-    let format = Format::from_path(path).context("请选择 PNG、JPEG 或 WebP 图片")?;
+    let format = Format::from_path(path).context("请选择 PNG、JPEG、WebP 或 SVG 图片")?;
     ensure!(
         path.is_file() && path.metadata()?.len() <= codec::MAX_INPUT_BYTES as u64,
         "请选择不超过 128 MiB 的图片文件"
@@ -597,6 +597,7 @@ mod tests {
             "child/封面.JPG",
             "child/封面.JPEG",
             "封面.WebP",
+            "child/图标.SvG",
             "child/已压缩/cache.png",
             "已压缩/a.PNG",
             "ignore.txt",
@@ -607,7 +608,7 @@ mod tests {
         }
         let (files, errors) = scan(root, true);
         assert!(errors.is_empty());
-        assert_eq!(files.len(), 5);
+        assert_eq!(files.len(), 6);
         assert_eq!(scan(root, false).0.len(), 2);
         let saved = save(&files[0], b"image")?;
         assert_eq!(saved, root.join("已压缩/a (2).png"));
@@ -616,12 +617,13 @@ mod tests {
             ("child/封面.JPG", "已压缩/child/封面.jpg"),
             ("child/封面.JPEG", "已压缩/child/封面.jpeg"),
             ("封面.WebP", "已压缩/封面.webp"),
+            ("child/图标.SvG", "已压缩/child/图标.svg"),
         ] {
             let input = files.iter().find(|f| f.path == root.join(src)).unwrap();
             assert_eq!(save(input, b"image")?, root.join(dest));
         }
         assert_eq!(fs::read(root.join("已压缩/a.PNG"))?, b"keep");
-        assert_eq!(scan(root, true).0.len(), 5);
+        assert_eq!(scan(root, true).0.len(), 6);
         Ok(())
     }
     #[test]

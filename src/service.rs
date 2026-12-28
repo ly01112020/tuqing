@@ -126,7 +126,7 @@ async fn compress(
     let format = Format::from_extension(&extension).ok_or_else(|| {
         (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "请选择 PNG、JPEG 或 WebP 图片".into(),
+            "请选择 PNG、JPEG、WebP 或 SVG 图片".into(),
         )
     })?;
     if !request
@@ -246,6 +246,31 @@ mod tests {
         let address = server.address;
         server.stop();
         assert!(TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn returns_vector_download_for_svg() -> Result<()> {
+        let server = Service::bind(Ipv4Addr::LOCALHOST, 0)?;
+        let input = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><path id="unused" d="M0 0h8"/></svg>"#;
+        let headers = format!(
+            "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
+            input.len()
+        );
+        for mode in ["auto", "compact", "lossless"] {
+            let (headers, result) = request(
+                &server,
+                &format!("POST /compress/{mode}/svg"),
+                &headers,
+                input,
+            );
+            assert!(headers.starts_with("HTTP/1.1 200"));
+            assert!(headers.contains("content-type: image/svg+xml"));
+            assert!(headers.contains("x-image-width: 40"));
+            assert!(headers.contains("x-image-height: 20"));
+            assert_eq!(result,br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><path d="M0 0h8"/></svg>"#);
+        }
+        server.stop();
         Ok(())
     }
 

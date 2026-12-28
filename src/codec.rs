@@ -5,6 +5,7 @@ use png::{BitDepth, ColorType, Compression, Decoder, Encoder, FilterType, Transf
 use std::{collections::HashMap, path::Path};
 
 mod jpeg_webp;
+mod svg;
 
 pub const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
@@ -13,6 +14,7 @@ pub enum Format {
     Png,
     Jpeg,
     Webp,
+    Svg,
 }
 
 impl Format {
@@ -27,6 +29,8 @@ impl Format {
             Some(Self::Jpeg)
         } else if ext.eq_ignore_ascii_case("webp") {
             Some(Self::Webp)
+        } else if ext.eq_ignore_ascii_case("svg") {
+            Some(Self::Svg)
         } else {
             None
         }
@@ -37,6 +41,7 @@ impl Format {
             Self::Png => "PNG",
             Self::Jpeg => "JPEG",
             Self::Webp => "WebP",
+            Self::Svg => "SVG",
         }
     }
 
@@ -45,6 +50,7 @@ impl Format {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Webp => "image/webp",
+            Self::Svg => "image/svg+xml",
         }
     }
 }
@@ -64,8 +70,10 @@ pub struct Compressed {
 }
 
 pub fn compress(bytes: &[u8], format: Format, mode: Mode) -> Result<Compressed> {
-    if format != Format::Png {
-        return jpeg_webp::compress(bytes, format, mode);
+    match format {
+        Format::Svg => return svg::compress(bytes),
+        Format::Jpeg | Format::Webp => return jpeg_webp::compress(bytes, format, mode),
+        Format::Png => {}
     }
     let image = decode(bytes)?;
     let (bytes, method) = image.compress(bytes.len(), mode)?;
