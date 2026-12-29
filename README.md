@@ -67,3 +67,9 @@ cargo +stable-x86_64-pc-windows-msvc rustc --locked --release --bin tuqing -- -C
 WebP 编码使用 libwebp，版权和授权说明见 [libwebp-COPYING](libwebp-COPYING) 和 [libwebp-PATENTS](libwebp-PATENTS)。
 
 This software is based in part on the work of the Independent JPEG Group.
+
+### Claude 抓取与使用声明
+
+本项目明确拒绝 Anthropic 及其代理通过 `ClaudeBot`、`Claude-SearchBot`、`Claude-User` 或其他方式为 Claude 抓取、收集或索引本仓库的内容，也反对将代码、文档和图像用于 Claude 的训练、微调、评测、检索或回答生成。
+
+对本仓库中未另行授权且依法需要权利人许可的原创内容，未经权利人事先书面许可，禁止上述抓取和使用。对 GPL 或其他许可证已授予的权利，本声明仅表达项目意愿，不附加限制。
