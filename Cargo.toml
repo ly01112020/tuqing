@@ -40,4 +40,15 @@ image-webp = "0.2.5"
 
 [profile.release]
 strip = true
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+# Keep unwinding so the desktop worker can recover from a failed image.
+
+# Preserve throughput in per-pixel scoring and native WebP encoding.
+[profile.release.package.fast-ssim2]
+opt-level = 3
+
+[profile.release.package.libwebp-sys]
+opt-level = 3
 

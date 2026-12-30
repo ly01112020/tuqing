@@ -2,7 +2,7 @@
 use super::{Compressed, Format, Mode, Picture, Source, decode, decode_png, jpeg_webp::Raster};
 use anyhow::{Context, Result, ensure};
 use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2};
-use image::{ColorType, DynamicImage, RgbaImage, metadata::Orientation};
+use image::{ColorType, RgbaImage, imageops, metadata::Orientation};
 use imagequant::RGBA;
 
 const TILE: usize = 512;
@@ -270,14 +270,32 @@ impl Raster {
             self.color = ColorType::Rgba8;
         }
         if orientation != Orientation::NoTransforms {
-            let mut rgba = DynamicImage::ImageRgba8(
-                RgbaImage::from_raw(self.width, self.height, self.pixels)
-                    .context("图片数据不完整")?,
-            );
-            rgba.apply_orientation(orientation);
+            // Only RGBA8 reaches this point. Avoid linking transforms for all
+            // the other channel layouts and bit depths in DynamicImage.
+            let mut rgba = RgbaImage::from_raw(self.width, self.height, self.pixels)
+                .context("图片数据不完整")?;
+            match orientation {
+                Orientation::Rotate90 | Orientation::Rotate90FlipH => {
+                    rgba = imageops::rotate90(&rgba)
+                }
+                Orientation::Rotate270 | Orientation::Rotate270FlipH => {
+                    rgba = imageops::rotate270(&rgba)
+                }
+                Orientation::Rotate180 => imageops::rotate180_in_place(&mut rgba),
+                Orientation::FlipVertical => imageops::flip_vertical_in_place(&mut rgba),
+                _ => {}
+            }
+            if matches!(
+                orientation,
+                Orientation::FlipHorizontal
+                    | Orientation::Rotate90FlipH
+                    | Orientation::Rotate270FlipH
+            ) {
+                imageops::flip_horizontal_in_place(&mut rgba);
+            }
             self.width = rgba.width();
             self.height = rgba.height();
-            self.pixels = rgba.into_rgba8().into_raw();
+            self.pixels = rgba.into_raw();
         }
         let (pixels, _) = self.pixels.as_chunks::<4>();
         if dst == Format::Jpeg || pixels.iter().all(|p| p[3] == 255) {
@@ -671,6 +689,36 @@ mod tests {
                 assert_eq!(a.pixels, b.pixels);
             }
             println!("verified\t{}\t{score:.5}", key.to_string_lossy());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rgba_export_matches_all_exif_orientations() -> Result<()> {
+        let image = RgbaImage::from_fn(5, 3, |x, y| {
+            image::Rgba([x as u8, y as u8, 17, (x + 5 * y) as u8])
+        });
+        for tag in 1..=8 {
+            let mut exif =
+                b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0".to_vec();
+            exif[18] = tag;
+            let source = Raster {
+                width: image.width(),
+                height: image.height(),
+                color: ColorType::Rgba8,
+                pixels: image.as_raw().clone(),
+                exif: Some(exif),
+                xmp: None,
+                icc: None,
+            };
+            let out = source.convert(Format::Webp)?;
+            let mut expected = image::DynamicImage::ImageRgba8(image.clone());
+            expected.apply_orientation(Orientation::from_exif(tag).unwrap());
+            assert_eq!(
+                out.display_dimensions(),
+                (expected.width(), expected.height())
+            );
+            assert_eq!(out.pixels, expected.into_rgba8().into_raw(), "EXIF {tag}");
         }
         Ok(())
     }
