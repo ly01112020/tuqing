@@ -851,7 +851,7 @@ mod tests {
         {
             let mut enc = png::Encoder::new(&mut bytes, 1, 1);
             enc.set_color(png::ColorType::Rgb);
-            enc.set_compression(png::Compression::Default);
+            enc.set_compression(png::Compression::Balanced);
             let mut writer = enc.write_header()?;
             writer.write_image_data(&[62, 98, 173])?;
             writer.finish()?;

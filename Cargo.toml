@@ -18,7 +18,7 @@ libwebp-sys = "0.14.5"
 imagequant = "4.4.1"
 jpeg-encoder = "0.7.1"
 oxipng = { version = "10.2.1", default-features = false }
-png = "0.17.16"
+png = "0.18.1"
 resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
 rfd = "0.16"
 roxmltree = "0.21"

@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use flate2 as _; // Use zlib-rs for the PNG encoder.
 use imagequant::RGBA;
-use png::{BitDepth, ColorType, Compression, Decoder, Encoder, FilterType, Transformations};
+use png::{BitDepth, ColorType, Compression, Decoder, Encoder, Filter, Transformations};
 use std::{collections::HashMap, path::Path};
 
 #[cfg(test)]
@@ -105,11 +105,12 @@ pub fn process(
         mode != Mode::Lossless || image.pixels == check.pixels,
         "无损校验未通过"
     );
+    let (width, height) = image.display_dimensions();
     Ok(Compressed {
         score: None,
         bytes,
-        width: image.w,
-        height: image.h,
+        width,
+        height,
         method,
     })
 }
@@ -132,7 +133,7 @@ struct Picture {
 }
 
 fn decode(bytes: &[u8]) -> Result<Picture> {
-    let mut dec = Decoder::new(bytes);
+    let mut dec = Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(Transformations::EXPAND);
     let mut r = dec.read_info()?;
     let src = r.info();
@@ -146,14 +147,30 @@ fn decode(bytes: &[u8]) -> Result<Picture> {
         "暂不处理 16 位 PNG"
     );
     check_dimensions(src.width, src.height)?;
+    ensure!(
+        src.coding_independent_code_points
+            .is_none_or(|c| c.color_primaries == 1
+                && c.transfer_function == 13
+                && c.matrix_coefficients == 0
+                && c.is_video_full_range_image)
+            && src.mastering_display_color_volume.is_none()
+            && src.content_light_level.is_none(),
+        "暂不支持此 PNG 的色彩或 HDR 信息，已保留原图"
+    );
     let mut info = png::Info::with_size(src.width, src.height);
     info.srgb = src.srgb;
-    info.source_gamma = src.source_gamma;
-    info.source_chromaticities = src.source_chromaticities;
+    info.source_gamma = src.gamma();
+    info.source_chromaticities = src.chromaticities();
     info.icc_profile = src.icc_profile.clone();
-    info.exif_metadata = src.exif_metadata.clone();
-    let mut buf = vec![0; r.output_buffer_size()];
+    let mut buf = vec![
+        0;
+        r.output_buffer_size()
+            .ok_or_else(|| anyhow::anyhow!("PNG 画布过大"))?
+    ];
     let frame = r.next_frame(&mut buf)?;
+    // eXIf can follow the image data. Read through IEND before copying orientation.
+    r.finish()?;
+    info.exif_metadata = r.info().exif_metadata.clone();
     let pixels: Vec<_> = buf[..frame.buffer_size()]
         .chunks_exact(frame.color_type.samples())
         .map(|p| match *p {
@@ -176,13 +193,43 @@ fn decode(bytes: &[u8]) -> Result<Picture> {
 }
 
 impl Picture {
+    fn display_dimensions(&self) -> (u32, u32) {
+        let orientation = self
+            .info
+            .exif_metadata
+            .as_deref()
+            .and_then(image::metadata::Orientation::from_exif_chunk);
+        if orientation.is_some_and(|o| o.to_exif() >= 5) {
+            (self.h, self.w)
+        } else {
+            (self.w, self.h)
+        }
+    }
+
+    fn check_export_color(&self) -> Result<()> {
+        if self.info.srgb.is_none() && self.info.icc_profile.is_none() {
+            let mut standard = png::Info::with_size(1, 1);
+            standard.srgb = Some(png::SrgbRenderingIntent::Perceptual);
+            ensure!(
+                self.info
+                    .source_gamma
+                    .is_none_or(|v| Some(v) == standard.gamma())
+                    && self
+                        .info
+                        .source_chromaticities
+                        .is_none_or(|v| Some(v) == standard.chromaticities()),
+                "此 PNG 使用特殊色彩参数，请保留 PNG 格式，或先转换为 sRGB"
+            );
+        }
+        Ok(())
+    }
     fn encode(&self, data: &[u8], palette: Option<&[RGBA]>) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         {
             let packed;
             let mut data = data;
             let mut enc = Encoder::with_info(&mut bytes, self.info.clone())?;
-            enc.set_compression(Compression::Default);
+            enc.set_compression(Compression::Balanced);
             if let Some(pal) = palette {
                 enc.set_color(ColorType::Indexed);
                 let depth = match pal.len() {
@@ -209,7 +256,7 @@ impl Picture {
                     packed = pixels;
                     data = &packed;
                 }
-                enc.set_filter(FilterType::NoFilter);
+                enc.set_filter(Filter::NoFilter);
                 enc.set_palette(pal.iter().flat_map(|p| [p.r, p.g, p.b]).collect::<Vec<_>>());
                 if let Some(k) = pal.iter().rposition(|p| p.a != 255) {
                     enc.set_trns(pal[..=k].iter().map(|p| p.a).collect::<Vec<_>>());
@@ -221,7 +268,7 @@ impl Picture {
                     (false, true) => ColorType::Rgb,
                     (false, false) => ColorType::Rgba,
                 });
-                enc.set_filter(FilterType::Paeth);
+                enc.set_filter(Filter::Paeth);
             }
             let mut writer = enc.write_header()?;
             writer.write_image_data(data)?;
@@ -413,6 +460,52 @@ impl Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn png_orientation_before_and_after_idat() -> Result<()> {
+        let orientation = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut info = png::Info::with_size(3, 2);
+        info.color_type = ColorType::Rgb;
+        info.exif_metadata = Some(orientation.as_slice().into());
+        let mut bytes = vec![];
+        let mut writer = Encoder::with_info(&mut bytes, info)?.write_header()?;
+        writer.write_image_data(&[255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0])?;
+        writer.finish()?;
+        for tail in [false, true] {
+            if tail {
+                let start = bytes.windows(4).position(|s| s == b"eXIf").unwrap() - 4;
+                let exif = bytes
+                    .drain(start..start + 12 + orientation.len())
+                    .collect::<Vec<_>>();
+                bytes.splice(bytes.len() - 12..bytes.len() - 12, exif);
+            }
+            let out = process(&bytes, Format::Png, Mode::Lossless, Some(Format::Webp))?;
+            let image = image::load_from_memory(&out.bytes)?.into_rgb8();
+            assert_eq!(image.dimensions(), (2, 3));
+            assert_eq!(image[(0, 0)].0, [0, 0, 255]);
+            assert_eq!(image[(1, 0)].0, [255, 0, 0]);
+            for mode in [Mode::Visual, Mode::Lossless] {
+                let png = process(&bytes, Format::Png, mode, None)?;
+                assert_eq!((png.width, png.height), (2, 3));
+                assert_eq!(
+                    decode(&png.bytes)?.info.exif_metadata.as_deref(),
+                    Some(orientation.as_slice())
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn png_conversion_refuses_to_drop_nonstandard_gamma() -> Result<()> {
+        let mut bytes = vec![];
+        let mut enc = Encoder::new(&mut bytes, 8, 8);
+        enc.set_source_gamma(png::ScaledFloat::new(1.));
+        let mut w = enc.write_header()?;
+        w.write_image_data(&[128; 64])?;
+        w.finish()?;
+        assert!(process(&bytes, Format::Png, Mode::Lossless, Some(Format::Webp)).is_err());
+        Ok(())
+    }
     #[test]
     fn visual_transcodes_every_raster_pair() -> Result<()> {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="32" height="48" fill="red"/></svg>"#;

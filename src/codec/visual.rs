@@ -136,6 +136,7 @@ pub(super) fn process(bytes: &[u8], src: Format, mode: Mode, dst: Format) -> Res
             Format::Svg => super::svg::rasterize(bytes)?,
             Format::Png => {
                 let p = decode(bytes)?;
+                p.check_export_color()?;
                 Raster {
                     width: p.w,
                     height: p.h,
@@ -235,7 +236,7 @@ impl Raster {
 
 impl Search {
     fn png(&mut self, p: &Picture) -> Result<()> {
-        (self.width, self.height) = (p.w, p.h);
+        (self.width, self.height) = p.display_dimensions();
         let mut exact = p.predict(0, false)?;
         if let Some(palette) = p.exact_palette()?
             && palette.len() < exact.len()
@@ -282,7 +283,11 @@ impl Search {
         }
         let q = decode(&bytes)?;
         ensure!((p.w, p.h) == (q.w, q.h), "尺寸校验未通过");
-        if p.info.icc_profile != q.info.icc_profile || p.info.exif_metadata != q.info.exif_metadata
+        if p.info.icc_profile != q.info.icc_profile
+            || p.info.exif_metadata != q.info.exif_metadata
+            || p.info.srgb != q.info.srgb
+            || p.info.source_gamma != q.info.source_gamma
+            || p.info.source_chromaticities != q.info.source_chromaticities
         {
             return Ok(false);
         }

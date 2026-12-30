@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>图轻 · 图片压缩</title>
+<title>图轻 · 图片压缩与格式转换</title>
 <style>
 * { box-sizing: border-box }
 :root {
@@ -297,7 +297,7 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
   width: 76px;
   height: 56px;
   border-radius: var(--small-radius);
-  object-fit: cover;
+  object-fit: contain;
   border: 1px solid var(--border);
   cursor: pointer;
   background: white;
@@ -828,8 +828,8 @@ async function uploadImage({file,ext,kind},mode,label,target){
     name:file.name,format:kind,output,extension,score:score==null?null:Number(score),saved:!kept,
     mode:label,method:output==='SVG'?'SVG 矢量优化':output+' · '+label,
     w:Number(response.headers.get('x-image-width')),h:Number(response.headers.get('x-image-height')),
-    before:file.size,after:result.size,
-    original:URL.createObjectURL(kind==='SVG'?file.slice(0,file.size,'image/svg+xml'):file),result:URL.createObjectURL(result)
+    before:file.size,after:kept?file.size:result.size,
+    original:URL.createObjectURL(kind==='SVG'?file.slice(0,file.size,'image/svg+xml'):file),result:URL.createObjectURL(kept?file:result)
   };
 }
 async function startUploads(){
