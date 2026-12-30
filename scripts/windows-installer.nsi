@@ -9,6 +9,11 @@ ManifestDPIAware true
 !include x64.nsh
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Tuqing"
 !define APP_DIR "$LOCALAPPDATA\Programs\Tuqing"
+!define WEBVIEW2_MACHINE_KEY "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+!define WEBVIEW2_USER_KEY "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+
+Var WebView2Installed
+Var WebView2ExitCode
 
 Name "图轻"
 OutFile "${OUTPUT}"
@@ -47,6 +52,41 @@ Function .onInit
     Abort
   ${EndIf}
 FunctionEnd
+
+Function DetectWebView2
+  StrCpy $WebView2Installed "0"
+  ; Microsoft documents the machine-wide key in WOW6432Node on x64 Windows.
+  ReadRegStr $0 HKLM "${WEBVIEW2_MACHINE_KEY}" "pv"
+  ${If} $0 != ""
+  ${AndIf} $0 != "0.0.0.0"
+    StrCpy $WebView2Installed "1"
+  ${EndIf}
+  ; Also accept a per-user Evergreen Runtime.
+  ReadRegStr $0 HKCU "${WEBVIEW2_USER_KEY}" "pv"
+  ${If} $0 != ""
+  ${AndIf} $0 != "0.0.0.0"
+    StrCpy $WebView2Installed "1"
+  ${EndIf}
+FunctionEnd
+
+Section "-WebView2 Runtime"
+  Call DetectWebView2
+  ${If} $WebView2Installed == "0"
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON1 "图轻需要 Microsoft Edge WebView2 Runtime 才能运行。现在安装吗？安装 Runtime 需要联网；选择“否”将取消图轻安装。" IDYES install_webview2 IDNO cancel_tuqing_install
+cancel_tuqing_install:
+    Abort
+install_webview2:
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
+    File "/oname=MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2_BOOTSTRAPPER}"
+    ExecWait '"$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe" /install' $WebView2ExitCode
+    Call DetectWebView2
+    ${If} $WebView2Installed == "0"
+      MessageBox MB_OK|MB_ICONSTOP "WebView2 Runtime 未能安装（退出代码：$WebView2ExitCode）。请检查网络连接，或联系管理员后重试。" /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+SectionEnd
 
 Section "图轻"
   SetShellVarContext current

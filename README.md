@@ -31,7 +31,7 @@ Linux 和 macOS 可按下方说明从源码打包。Linux 解压后运行目录�
 
 EXE 仍包含 PNG、JPEG、WebP、HEIC、HEIF、AVIF、SVG 和桌面界面，并静态链接编解码器，因此解压后不用另装这些库。Release 构建使用跨依赖链接时优化和面向体积的编译选项；高频画质评分与 WebP 编码仍使用优化编译。构建保留错误恢复所需的展开信息，以免单张图片异常终止整个批处理。
 
-Windows 可选生成 LZMA 压缩安装程序。当前源码构建的安装文件约 3.46 MiB；安装后应用约 10.99 MiB。安装程序会在当前用户的开始菜单创建快捷方式，也可以通过 Windows“已安装的应用”卸载。运行需要 Microsoft Edge WebView2。
+Windows 可选生成 LZMA 压缩安装程序。当前源码构建的安装文件约 5.27 MiB；安装后应用约 10.99 MiB。安装程序会检查 WebView2 Runtime；若缺少，会询问是否安装。选择安装会启动微软 Evergreen Bootstrapper 并联网获取 Runtime；选择否会取消图轻安装。安装后会在当前用户的开始菜单创建快捷方式，也可以通过 Windows“已安装的应用”卸载。
 
 ## 手机照片与 AVIF · v1.3.0
 
@@ -97,7 +97,7 @@ Windows 可选生成 LZMA 压缩安装程序。当前源码构建的安装文件
 输出目录默认为 `dist/`，可用环境变量 `TUQING_DIST_DIR` 指定其他目录。成功后会替换同名包。Linux 和 macOS 按 Rust 主机架构生成 `x64` 或 `arm64` 包。每个包都包含 README 和许可文件。
 
 - Windows 首次使用时运行 `rustup toolchain install stable-x86_64-pc-windows-msvc`，并在 Visual Studio 生成工具中安装「使用 C++ 的桌面开发」。
-- Windows 需要安装包时，安装 NSIS 3 并运行 `.\package-windows.cmd --installer`，一次生成便携 ZIP 和 `tuqing-v<版本>-windows-x64-setup.exe`。也可通过环境变量 `MAKENSIS` 指定 `makensis.exe` 的完整路径。安装包使用 LZMA 压缩，安装到当前用户的 `%LOCALAPPDATA%\Programs\Tuqing`，添加开始菜单快捷方式，可在 Windows 的“已安装的应用”中卸载。运行仍需 WebView2。
+- Windows 需要安装包时，安装 NSIS 3 并确保系统提供 `curl.exe`，运行 `.\package-windows.cmd --installer`，一次生成便携 ZIP 和 `tuqing-v<版本>-windows-x64-setup.exe`。打包时会从微软官方地址下载 Evergreen Bootstrapper 并嵌入安装包；已下载的文件会缓存在 Cargo 目标目录，供后续打包复用。安装时若检测不到 WebView2 Runtime，会询问是否联网安装，选择否会取消图轻安装。也可通过环境变量 `MAKENSIS` 指定 `makensis.exe` 的完整路径。程序安装到当前用户的 `%LOCALAPPDATA%\Programs\Tuqing`，添加开始菜单快捷方式，可在 Windows 的“已安装的应用”中卸载。
 - Linux 包动态依赖系统的 GTK 3 和 WebKitGTK 4.1。建议在计划支持的最旧发行版上打包。文件选择和系统提示使用桌面门户及 Zenity，打开输出目录使用 `xdg-open`。以 Ubuntu 24.04 为例，可运行以下命令安装依赖。
 
   ```sh

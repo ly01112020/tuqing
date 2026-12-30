@@ -4,6 +4,7 @@ pushd "%~dp0" || exit /b 1
 set "toolchain=+stable-x86_64-pc-windows-msvc"
 set "target=x86_64-pc-windows-msvc"
 set "tempzip="
+set "tempwebview="
 if not defined TUQING_DIST_DIR set "TUQING_DIST_DIR=dist"
 if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=target"
 set "bin=%CARGO_TARGET_DIR%\%target%\release"
@@ -20,7 +21,6 @@ if errorlevel 1 (
     echo NSIS 3 is required for --installer. Set MAKENSIS to the path of makensis.exe. 1>&2
     goto failed
 )
-
 :build
 rem cargo pkgid ends in #version or #tuqing@version.
 set "version="
@@ -44,7 +44,24 @@ if errorlevel 1 goto failed
 echo Created "%archive%"
 if "%~1"=="" goto done
 set "setup=%TUQING_DIST_DIR%\tuqing-v%version%-windows-x64-setup.exe"
-"%MAKENSIS%" /V2 /NOCD /INPUTCHARSET UTF8 "/DVERSION=%version%" "/DOUTPUT=%setup%" "/DBINARY=%bin%\tuqing.exe" scripts\windows-installer.nsi
+set "webviewdir=%CARGO_TARGET_DIR%\webview2"
+if not exist "%webviewdir%\" mkdir "%webviewdir%"
+if errorlevel 1 goto failed
+set "webview=%webviewdir%\MicrosoftEdgeWebview2Setup.exe"
+if exist "%webview%" goto webview_ready
+where curl.exe >nul 2>&1
+if errorlevel 1 (
+    echo curl.exe is required to download Microsoft's WebView2 Bootstrapper. 1>&2
+    goto failed
+)
+set "tempwebview=%webviewdir%\.MicrosoftEdgeWebview2Setup-%RANDOM%-%RANDOM%.exe"
+curl.exe --fail --location --retry 3 "https://go.microsoft.com/fwlink/p/?LinkId=2124703" --output "%tempwebview%"
+if errorlevel 1 goto failed
+move /y "%tempwebview%" "%webview%" >nul
+if errorlevel 1 goto failed
+set "tempwebview="
+:webview_ready
+"%MAKENSIS%" /V2 /NOCD /INPUTCHARSET UTF8 "/DVERSION=%version%" "/DOUTPUT=%setup%" "/DBINARY=%bin%\tuqing.exe" "/DWEBVIEW2_BOOTSTRAPPER=%webview%" scripts\windows-installer.nsi
 if errorlevel 1 goto failed
 echo Created "%setup%"
 :done
@@ -53,6 +70,7 @@ exit /b 0
 
 :failed
 if defined tempzip if exist "%tempzip%" del /q "%tempzip%"
+if defined tempwebview if exist "%tempwebview%" del /q "%tempwebview%"
 echo Windows packaging failed. 1>&2
 popd
 exit /b 1
