@@ -120,9 +120,40 @@ fn stage_paths(queue: &mut Vec<Queued>, paths: Vec<PathBuf>) -> usize {
     skipped
 }
 
-type Job = (Input, Mode);
+type Job = (Input, Mode, Option<Format>);
 
-fn prepare(queue: Vec<Queued>, mode: Mode, recursive: bool) -> (Vec<Job>, Vec<Value>) {
+// Keep pending work on the UI thread. A pause or stop never interrupts a file write.
+#[derive(Default)]
+struct Batch {
+    waiting: std::collections::VecDeque<Job>,
+    running: bool,
+    paused: bool,
+}
+
+impl Batch {
+    fn dispatch(&mut self, tx: &mpsc::Sender<Job>) {
+        if !self.running
+            && !self.paused
+            && let Some(job) = self.waiting.pop_front()
+        {
+            self.running = tx.send(job).is_ok();
+        }
+    }
+    fn stop(&mut self) {
+        self.waiting.clear();
+        self.paused = false;
+    }
+    fn pending(&self) -> usize {
+        self.waiting.len() + usize::from(self.running)
+    }
+}
+
+fn prepare(
+    queue: Vec<Queued>,
+    mode: Mode,
+    recursive: bool,
+    target: Option<Format>,
+) -> (Vec<Job>, Vec<Value>) {
     let mut jobs = Vec::new();
     let mut errors = Vec::new();
     let mut seen = HashSet::new();
@@ -135,13 +166,13 @@ fn prepare(queue: Vec<Queued>, mode: Mode, recursive: bool) -> (Vec<Job>, Vec<Va
                     files
                         .into_iter()
                         .filter(|input| seen.insert((input.path.clone(), mode)))
-                        .map(|input| (input, mode)),
+                        .map(|input| (input, mode, target)),
                 );
             }
             Queued::File(input, selected_mode) => {
                 let selected_mode = selected_mode.unwrap_or(mode);
                 if seen.insert((input.path.clone(), selected_mode)) {
-                    jobs.push((input, selected_mode));
+                    jobs.push((input, selected_mode, target));
                 }
             }
         }
@@ -199,7 +230,7 @@ fn scan(root: &Path, recursive: bool) -> (Vec<Input>, Vec<Value>) {
     (files, errors)
 }
 
-fn save(input: &Input, bytes: &[u8]) -> Result<PathBuf> {
+fn save(input: &Input, bytes: &[u8], target: Option<Format>) -> Result<PathBuf> {
     let path = &input.path;
     let dir = input.output_dir()?;
     fs::create_dir_all(&dir)?;
@@ -209,6 +240,11 @@ fn save(input: &Input, bytes: &[u8]) -> Result<PathBuf> {
         .context("文件缺少扩展名")?
         .to_ascii_lowercase();
     let ext = ext.to_string_lossy();
+    let ext = if let Some(fmt) = target {
+        fmt.extension()
+    } else {
+        ext.as_ref()
+    };
     for i in 1..=9999 {
         let name = if i == 1 {
             format!("{stem}.{ext}")
@@ -232,7 +268,12 @@ fn save(input: &Input, bytes: &[u8]) -> Result<PathBuf> {
     anyhow::bail!("同名文件过多")
 }
 
-fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value, PathBuf)> {
+fn compress(
+    input: &Input,
+    mode: Mode,
+    target: Option<Format>,
+    previews: Option<&Path>,
+) -> Result<(Value, PathBuf)> {
     let path = &input.path;
     let format = Format::from_path(path).context("请选择 PNG、JPEG、WebP 或 SVG 图片")?;
     ensure!(
@@ -240,10 +281,13 @@ fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value
         "请选择不超过 128 MiB 的图片文件"
     );
     let bytes = fs::read(path)?;
-    let result = codec::process(&bytes, format, mode, None)?;
-    let saved = result.bytes.len() < bytes.len();
+    let conversion = target.filter(|t| *t != format);
+    let result = codec::process(&bytes, format, mode, conversion)?;
+    let saved = conversion.is_some() || result.bytes.len() < bytes.len();
     let dest = if saved {
-        save(input, &result.bytes)?
+        save(input, &result.bytes, conversion)?
+    } else if mode == Mode::Visual {
+        path.clone()
     } else {
         let dir = previews.context("体积未减小，已保留原图")?;
         let ext = path
@@ -258,6 +302,7 @@ fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value
     };
     let mode_name = mode_label(mode);
     let row = json!({"name":input.label(),"w":result.width,"h":result.height,
+        "output":target.unwrap_or(format).name(),"score":result.score,
         "ow":result.width,"oh":result.height,"saved":saved,"mode":mode_name,"format":format.name(),
         "before":bytes.len(),"after":result.bytes.len(),"method":result.method,"dest":dest.to_string_lossy()});
     Ok((row, dest))
@@ -269,6 +314,8 @@ enum Msg {
     PickFolders,
     Service(bool),
     Start,
+    Pause(bool),
+    Stop,
     ClearQueue,
     ClearHistory,
     Remove(usize),
@@ -278,6 +325,7 @@ enum Msg {
     Open(usize),
     Retry(usize, Mode),
     Mode(Mode),
+    Target(Option<Format>),
     Progress(String),
     Done(Value, Option<(Input, PathBuf)>),
 }
@@ -312,13 +360,14 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
     );
     let preview_dir = previews.as_ref().unwrap().path().to_owned();
     thread::spawn(move || {
-        for (path, mode) in rx {
+        for (path, mode, target) in rx {
             let name = path.label();
             if worker.send_event(Msg::Progress(name.clone())).is_err() {
                 break;
             }
-            let result = std::panic::catch_unwind(|| compress(&path, mode, Some(&preview_dir)))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("处理失败")));
+            let result =
+                std::panic::catch_unwind(|| compress(&path, mode, target, Some(&preview_dir)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("处理失败")));
             let msg = match result {
                 Ok((row, dest)) => Msg::Done(row, Some((path, dest))),
                 Err(e) => Msg::Done(json!({"name":name,"error":e.to_string()}), None),
@@ -372,6 +421,9 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 "service-on" => Msg::Service(true),
                 "service-off" => Msg::Service(false),
                 "start" => Msg::Start,
+                "pause" => Msg::Pause(true),
+                "resume" => Msg::Pause(false),
+                "stop" => Msg::Stop,
                 "clear-queue" => Msg::ClearQueue,
                 "clear-history" => Msg::ClearHistory,
                 "recursive" => Msg::Recursive(true),
@@ -379,6 +431,11 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 "lossless" => Msg::Mode(Mode::Lossless),
                 "compact" => Msg::Mode(Mode::Compact),
                 "auto" => Msg::Mode(Mode::Smart),
+                "visual" => Msg::Mode(Mode::Visual),
+                "to:original" => Msg::Target(None),
+                "to:png" => Msg::Target(Some(Format::Png)),
+                "to:jpg" => Msg::Target(Some(Format::Jpeg)),
+                "to:webp" => Msg::Target(Some(Format::Webp)),
                 s => {
                     if let Some(id) = s.strip_prefix("open:").and_then(|x| x.parse().ok()) {
                         Msg::Open(id)
@@ -411,8 +468,10 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
     let mut originals: Vec<Input> = vec![];
     let mut queue = Vec::new();
     let mut recursive = true;
-    let mut mode = Mode::Smart;
-    let mut pending = 0usize;
+    let mut mode = Mode::Visual;
+    let mut target = None;
+    let mut batch = Batch::default();
+    let mut scanning = false;
     let mut service: Option<service::Service> = None;
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
@@ -436,7 +495,7 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if pending == 0
+                if !scanning && batch.pending() == 0
                     || rfd::MessageDialog::new()
                         .set_title("退出图轻")
                         .set_description("仍有图片正在处理。退出将停止剩余任务，是否退出？")
@@ -470,6 +529,7 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 mode = v;
                 return;
             }
+            Event::UserEvent(Msg::Target(v)) => target=v,
             Event::UserEvent(Msg::Recursive(v)) => {
                 recursive = v;
                 return;
@@ -516,7 +576,7 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 queue.clear();
                 show_queue(&queue, 0);
             }
-            Event::UserEvent(Msg::ClearHistory) if pending == 0 => {
+            Event::UserEvent(Msg::ClearHistory) if !scanning && batch.pending()==0 => {
                 originals.clear();
                 let history = std::mem::take(&mut *paths.write().unwrap());
                 if let Some(dir) = &previews {
@@ -524,28 +584,35 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 }
                 send(json!({"cleared":true}));
             }
-            Event::UserEvent(Msg::Start) if pending == 0 && !queue.is_empty() => {
+            Event::UserEvent(Msg::Start) if !scanning && batch.pending()==0 && !queue.is_empty() => {
                 let selected = std::mem::take(&mut queue);
-                pending = 1;
+                scanning=true;
                 show_queue(&queue, 0);
-                send(json!({"pending":pending,"scanning":true}));
+                send(json!({"pending":1,"scanning":true,"paused":false}));
                 let sender = background.clone();
                 thread::spawn(move || {
-                    let (jobs, errors) = prepare(selected, mode, recursive);
+                    let (jobs, errors) = prepare(selected, mode, recursive, target);
                     let _ = sender.send_event(Msg::Prepared(jobs, errors));
                 });
             }
             Event::UserEvent(Msg::Prepared(jobs, errors)) => {
-                pending = pending.saturating_sub(1);
-                for job in jobs {
-                    if tx.send(job).is_ok() {
-                        pending += 1;
-                    }
-                }
+                scanning=false;
+                batch=Batch{waiting:jobs.into(),..Batch::default()};
+                batch.dispatch(&tx);
+                let pending=batch.pending();
                 for err in errors {
                     send(json!({"item":err,"pending":pending}));
                 }
                 send(json!({"pending":pending,"scanning":false}));
+            }
+            Event::UserEvent(Msg::Pause(paused)) if !batch.waiting.is_empty() => {
+                batch.paused=paused;
+                batch.dispatch(&tx);
+                send(json!({"pending":batch.pending(),"paused":paused,"running":batch.running}));
+            }
+            Event::UserEvent(Msg::Stop) if batch.pending()>0=>{
+                batch.stop();
+                send(json!({"pending":batch.pending(),"paused":false,"stopping":batch.running}));
             }
             Event::UserEvent(Msg::Retry(id, retry_mode)) => {
                 // The original always occupies the even slot before a preview.
@@ -566,11 +633,12 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 return;
             }
             Event::UserEvent(Msg::Progress(name)) => {
-                send(json!({"current":name,"pending":pending}));
+                send(json!({"current":name,"pending":batch.pending()}));
                 return;
             }
             Event::UserEvent(Msg::Done(mut row, pair)) => {
-                pending = pending.saturating_sub(1);
+                batch.running=false;
+                batch.dispatch(&tx);
                 if let Some((a, b)) = pair {
                     let mut paths = paths.write().unwrap();
                     let id = paths.len();
@@ -580,7 +648,7 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                     row["result"] = json!(format!("{PREVIEW_BASE}/{}", id + 1));
                     row["id"] = json!(id + 1);
                 }
-                send(json!({"item":row,"pending":pending}));
+                send(json!({"item":row,"pending":batch.pending(),"paused":batch.paused,"running":batch.running}));
                 return;
             }
             _ => return,
@@ -601,17 +669,33 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|s| s == "--batch") {
         args.next();
-        let mode = match args.peek().and_then(|v| v.to_str()) {
-            Some("--compact") => {
-                args.next();
-                Mode::Compact
+        let mut mode = Mode::Smart;
+        let mut target = None;
+        while let Some(flag) = args.peek().and_then(|v| v.to_str()) {
+            match flag {
+                "--compact" => mode = Mode::Compact,
+                "--visual" => mode = Mode::Visual,
+                "--lossless" => mode = Mode::Lossless,
+                "--to" => {
+                    args.next();
+                    target = Some(
+                        args.next()
+                            .and_then(|ext| ext.to_str().and_then(Format::from_extension))
+                            .filter(|t| *t != Format::Svg)
+                            .context("请使用 --to png、jpg 或 webp")?,
+                    );
+                    continue;
+                }
+                "--" => {
+                    args.next();
+                    break;
+                }
+                _ if flag.starts_with("--") => anyhow::bail!("未知参数 {flag}"),
+                _ => break,
             }
-            Some("--lossless") => {
-                args.next();
-                Mode::Lossless
-            }
-            _ => Mode::Smart,
-        };
+            args.next();
+        }
+        ensure!(args.peek().is_some(), "请选择图片或目录");
         let mut failed = false;
         for path in args {
             let path = PathBuf::from(path);
@@ -622,7 +706,7 @@ fn main() -> Result<()> {
             };
             failed |= !errors.is_empty();
             for f in files {
-                failed |= compress(&f, mode, None).is_err();
+                failed |= compress(&f, mode, target, None).is_err();
             }
         }
         ensure!(!failed, "部分文件未生成");
@@ -643,6 +727,49 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paused_batch_does_not_lose_or_start_the_next_job() {
+        let (tx, rx) = mpsc::channel();
+        let mut batch = Batch::default();
+        for name in ["one", "two", "three"] {
+            batch
+                .waiting
+                .push_back((Input::single(name.into()), Mode::Visual, None));
+        }
+        batch.dispatch(&tx);
+        assert_eq!(rx.try_recv().unwrap().0.path, Path::new("one"));
+        batch.paused = true;
+        batch.running = false;
+        batch.dispatch(&tx);
+        assert!(rx.try_recv().is_err());
+        batch.paused = false;
+        batch.dispatch(&tx);
+        assert_eq!(rx.try_recv().unwrap().0.path, Path::new("two"));
+        batch.stop();
+        assert!(batch.running && batch.waiting.is_empty());
+        batch.running = false;
+        batch.dispatch(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn conversion_saves_larger_file_without_overwriting() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let input = Input::single(d.path().join("图标.svg"));
+        let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="9"/></svg>"#;
+        fs::write(&input.path, svg)?;
+        for name in ["图标.jpg", "图标 (2).jpg"] {
+            let (row, dest) = compress(&input, Mode::Smart, Some(Format::Jpeg), None)?;
+            assert_eq!(dest, d.path().join("已压缩").join(name));
+            assert_eq!(row["saved"], true);
+            assert!(dest.metadata()?.len() > svg.len() as u64);
+            assert_eq!(
+                image::guess_format(&fs::read(dest)?)?,
+                image::ImageFormat::Jpeg
+            );
+        }
+        assert_eq!(fs::read(&input.path)?, svg);
+        Ok(())
+    }
     #[test]
     fn folders_and_collision() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -666,9 +793,12 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(files.len(), 6);
         assert_eq!(scan(root, false).0.len(), 2);
-        let saved = save(&files[0], b"image")?;
+        let saved = save(&files[0], b"image", None)?;
         assert_eq!(saved, root.join("已压缩/a (2).png"));
-        assert_eq!(save(&files[1], b"image")?, root.join("已压缩/child/a.png"));
+        assert_eq!(
+            save(&files[1], b"image", None)?,
+            root.join("已压缩/child/a.png")
+        );
         for (src, dest) in [
             ("child/封面.JPG", "已压缩/child/封面.jpg"),
             ("child/封面.JPEG", "已压缩/child/封面.jpeg"),
@@ -676,7 +806,7 @@ mod tests {
             ("child/图标.SvG", "已压缩/child/图标.svg"),
         ] {
             let input = files.iter().find(|f| f.path == root.join(src)).unwrap();
-            assert_eq!(save(input, b"image")?, root.join(dest));
+            assert_eq!(save(input, b"image", None)?, root.join(dest));
         }
         assert_eq!(fs::read(root.join("已压缩/a.png"))?, b"keep");
         assert_eq!(scan(root, true).0.len(), 6);
@@ -731,6 +861,7 @@ mod tests {
         let (row, file) = compress(
             &Input::single(path.clone()),
             Mode::Lossless,
+            None,
             Some(preview.path()),
         )?;
         assert_eq!(row["saved"], false);

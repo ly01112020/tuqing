@@ -84,6 +84,8 @@ impl Raster {
         // Avoid blending neighbouring colours on fine lines and coloured text.
         if full_chroma {
             encoder.set_sampling_factor(SamplingFactor::F_1_1);
+        } else {
+            encoder.set_sampling_factor(SamplingFactor::F_2_2);
         }
         if let Some(icc) = &self.icc {
             // CMYK JPEGs decode to RGB. A CMYK profile cannot describe the RGB output.
@@ -131,7 +133,10 @@ impl Raster {
         config.lossless = i32::from(quality.is_none());
         config.exact = 1; // Preserve RGB under fully transparent pixels in lossless mode.
         config.quality = f32::from(quality.unwrap_or(75));
-        config.method = if deep {
+        config.thread_level = i32::from(deep && self.width * self.height > 1_000_000);
+        config.method = if deep
+            && (self.width * self.height <= 1_000_000 || quality.is_some_and(|q| q >= 97))
+        {
             6
         } else if quality.is_some() {
             4

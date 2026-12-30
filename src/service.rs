@@ -118,10 +118,21 @@ async fn compress(
     request: Request,
 ) -> Result<Response, (StatusCode, String)> {
     let mode = match mode.as_str() {
+        "visual" => Mode::Visual,
         "auto" => Mode::Smart,
         "compact" => Mode::Compact,
         "lossless" => Mode::Lossless,
         _ => return Err((StatusCode::BAD_REQUEST, "未知压缩模式".into())),
+    };
+    let target = match request.uri().query() {
+        None => None,
+        Some(query) => Some(
+            query
+                .strip_prefix("to=")
+                .and_then(Format::from_extension)
+                .filter(|f| *f != Format::Svg)
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "不支持的输出格式".to_owned()))?,
+        ),
     };
     let format = Format::from_extension(&extension).ok_or_else(|| {
         (
@@ -173,7 +184,7 @@ async fn compress(
     .map_err(|_| too_large())?;
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        codec::process(&bytes, format, mode, None)
+        codec::process(&bytes, format, mode, target)
     })
     .await
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "图片处理失败".into()))?
@@ -183,7 +194,7 @@ async fn compress(
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(format.mime()),
+        HeaderValue::from_static(target.unwrap_or(format).mime()),
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
@@ -191,6 +202,16 @@ async fn compress(
     );
     headers.insert("x-image-width", result.width.into());
     headers.insert("x-image-height", result.height.into());
+    headers.insert(
+        "x-output-extension",
+        HeaderValue::from_static(target.unwrap_or(format).extension()),
+    );
+    if let Some(score) = result.score {
+        headers.insert(
+            "x-image-score",
+            HeaderValue::from_str(&format!("{score:.2}")).unwrap(),
+        );
+    }
     Ok(response)
 }
 
@@ -223,6 +244,28 @@ mod tests {
         )
     }
 
+    #[test]
+    fn converts_web_download_with_matching_mime() -> Result<()> {
+        let server = Service::bind(Ipv4Addr::LOCALHOST, 0)?;
+        let input = include_bytes!("../assets/yangmei-96.png");
+        let h = format!(
+            "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
+            input.len()
+        );
+        let (headers, bytes) = request(&server, "POST /compress/visual/png?to=webp", &h, input);
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(
+            headers.contains("content-type: image/webp")
+                && headers.contains("x-output-extension: webp")
+        );
+        assert_eq!(image::guess_format(&bytes)?, image::ImageFormat::WebP);
+        assert!(
+            request(&server, "POST /compress/visual/png?to=bad", &h, input)
+                .0
+                .starts_with("HTTP/1.1 400")
+        );
+        Ok(())
+    }
     #[test]
     fn serves_ui_and_compresses_in_memory() -> Result<()> {
         let server = Service::bind(Ipv4Addr::LOCALHOST, 0)?;

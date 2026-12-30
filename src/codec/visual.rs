@@ -309,12 +309,16 @@ impl Search {
             (p.width, p.height)
         };
         if dst == Format::Webp {
-            self.raster_candidate(p, dst, p.webp(None, 100, true)?, "WebP 像素无损", true)?;
+            let exact = p.webp(None, 100, true)?;
+            let competitive = exact.len() / 2 <= self.limit;
+            self.raster_candidate(p, dst, exact, "WebP 像素无损", true)?;
             if self.mode == Mode::Lossless {
                 return Ok(());
             }
             if self.mode == Mode::Visual {
-                for near in [85, 65] {
+                // Large photographic input often costs far more in VP8L than VP8.
+                let levels: &[i32] = if competitive { &[85, 65] } else { &[75] };
+                for &near in levels {
                     if !self.raster_candidate(
                         p,
                         dst,
@@ -334,11 +338,7 @@ impl Search {
                     p,
                     dst,
                     p.encode_jpeg(q, full)?,
-                    if full {
-                        "JPEG 4:4:4"
-                    } else {
-                        "JPEG 自适应色度"
-                    },
+                    if full { "JPEG 4:4:4" } else { "JPEG 4:2:0" },
                     false,
                 )
             } else {
@@ -352,11 +352,14 @@ impl Search {
                     break;
                 }
                 let (mut lo, mut hi) = (68u8, 100u8);
-                let mut q = 92;
+                let mut q = if full { 92 } else { 97 };
                 for _ in 0..5 {
                     if encode(q, full)? {
                         hi = q - 1
                     } else {
+                        if !full && q == 97 {
+                            break;
+                        }
                         lo = q + 1
                     }
                     if lo > hi {
@@ -422,6 +425,33 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subsampling_candidates_are_distinct_even_at_high_quality() -> Result<()> {
+        let raster = Raster {
+            width: 64,
+            height: 64,
+            pixels: vec![128; 64 * 64 * 3],
+            color: ColorType::Rgb8,
+            exif: None,
+            icc: None,
+            xmp: None,
+        };
+        assert_ne!(
+            raster.encode_jpeg(95, true)?,
+            raster.encode_jpeg(95, false)?
+        );
+        Ok(())
+    }
+    #[test]
+    fn rejects_unsafe_or_oversized_svg_exports() {
+        for svg in [
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///test.png"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="12000" height="12000"><rect width="10" height="10"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>"#,
+        ] {
+            assert!(process(svg.as_bytes(), Format::Svg, Mode::Visual, Format::Png).is_err());
+        }
+    }
     #[test]
     fn protects_small_details_even_in_last_partial_tile() -> Result<()> {
         let white = |_| [255; 4];

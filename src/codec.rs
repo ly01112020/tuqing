@@ -4,6 +4,8 @@ use imagequant::RGBA;
 use png::{BitDepth, ColorType, Compression, Decoder, Encoder, FilterType, Transformations};
 use std::{collections::HashMap, path::Path};
 
+#[cfg(test)]
+mod benchmark;
 mod jpeg_webp;
 mod svg;
 mod visual;

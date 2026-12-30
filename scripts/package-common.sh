@@ -25,4 +25,4 @@ trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 payload="$stage/$name"
 mkdir "$payload"
-cp README.md LICENSE imagequant-COPYRIGHT libwebp-COPYING libwebp-PATENTS "$payload/"
+cp README.md LICENSE codec-NOTICES imagequant-COPYRIGHT libwebp-COPYING libwebp-PATENTS "$payload/"

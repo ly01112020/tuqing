@@ -21,7 +21,7 @@ if not exist "%TUQING_DIST_DIR%\" mkdir "%TUQING_DIST_DIR%"
 if errorlevel 1 goto failed
 set "archive=%TUQING_DIST_DIR%\%name%"
 set "tempzip=%TUQING_DIST_DIR%\.%RANDOM%-%RANDOM%-%name%"
-tar.exe -a -cf "%tempzip%" README.md LICENSE imagequant-COPYRIGHT libwebp-COPYING libwebp-PATENTS -C "target\%target%\release" tuqing.exe
+tar.exe -a -cf "%tempzip%" README.md LICENSE codec-NOTICES imagequant-COPYRIGHT libwebp-COPYING libwebp-PATENTS -C "target\%target%\release" tuqing.exe
 if errorlevel 1 goto failed
 move /y "%tempzip%" "%archive%" >nul
 if errorlevel 1 goto failed
