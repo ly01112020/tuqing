@@ -453,6 +453,7 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
 <div id="settings">
   <label>输出格式<select id="target">
     <option value="original">保持原格式</option>
+    <option value="smart">智能选择格式</option>
     <option value="png">PNG</option>
     <option value="jpg">JPEG</option>
     <option value="webp">WebP</option>
@@ -512,7 +513,7 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
     <button id="copyUrl">复制地址</button>
   </div>
   <span id="serviceStatus" role="status">仅在可信网络开启，同一局域网内可免登录访问</span>
-  <small class="end">v1.3.0</small>
+  <small class="end">v1.4.0</small>
 </div>
 <p id="webNote" hidden>图片由局域网内的主机处理。结果仅在本页保留，请在刷新或关闭前下载。</p>
 </main>
@@ -587,7 +588,7 @@ function renderCard(r){
   const equal=r.before===v.after;
   gain.firstChild.textContent=equal?'大小不变':(r.before>v.after?'↓ ':'↑ ')+saved(r.before,v.after).replace('-','');
   gain.classList.toggle('larger',converted&&v.after>r.before);
-  gain.lastChild.textContent=kept?'已保留原图':converted&&v.after>=r.before?'已转换':(v.left==='TinyPNG'?'相对原图':'节省 '+format(r.before-v.after));
+  gain.lastChild.textContent=kept?'已保留原图':converted&&v.after>r.before?'增大 '+format(v.after-r.before):converted&&equal?'已转换':(v.left==='TinyPNG'?'相对原图':'节省 '+format(r.before-v.after));
   const actions=document.createElement('div');actions.className='act';
   if(!samples && (web || !kept || (!vector && r.mode!=='极致压缩'))){
     const link=document.createElement('button');link.className='link';
@@ -932,7 +933,7 @@ function updateSettings(){
   const target=$('target').value,mode=$('mode'),jpeg=target==='jpg';
   mode.querySelector('[value=lossless]').disabled=jpeg;
   if(jpeg&&mode.value==='lossless')mode.value='balanced';
-  $('startCompress').textContent=target==='original'?'开始压缩':'开始转换';
+  $('startCompress').textContent=target==='smart'?'智能压缩':target==='original'?'开始压缩':'开始转换';
   const tips={
     high:'优先保留文字和细节，适合海报与大图',
     balanced:'兼顾清晰度和体积，推荐用于网站封面',
@@ -940,6 +941,7 @@ function updateSettings(){
     lossless:'逐像素校验，适合图标和透明素材'
   };
   const hints={
+    smart:'原格式、WebP、AVIF 择小，SVG 保持矢量',
     original:mode.value==='lossless'?'跳过 JPEG，SVG 仅清理冗余':'同格式只保存更小的结果',
     webp:'保留透明背景，跨格式另存',
     avif:'AV1 静态图，适合支持 AVIF 的网站',

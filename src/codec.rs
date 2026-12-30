@@ -145,6 +145,25 @@ impl Mode {
 
 pub use heif::preview_png;
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Target {
+    Original,
+    Smart,
+    Fixed(Format),
+}
+
+impl Target {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "original" => Some(Self::Original),
+            "smart" => Some(Self::Smart),
+            _ => Format::from_extension(value)
+                .filter(|f| *f != Format::Svg)
+                .map(Self::Fixed),
+        }
+    }
+}
+
 pub struct Compressed {
     pub score: Option<f64>,
     pub bytes: Vec<u8>,
@@ -153,6 +172,7 @@ pub struct Compressed {
     pub method: &'static str,
 }
 
+#[cfg(test)]
 pub fn process(
     bytes: &[u8],
     format: Format,
@@ -163,6 +183,23 @@ pub fn process(
 }
 
 impl Source {
+    pub fn export(
+        self,
+        bytes: &[u8],
+        format: Format,
+        mode: Mode,
+        target: Target,
+    ) -> Result<(Format, Compressed)> {
+        match target {
+            Target::Smart if format != Format::Svg => visual::smart(bytes, format, mode, self),
+            Target::Fixed(dst) => Ok((dst, self.process(bytes, format, mode, Some(dst))?)),
+            // Keep scalable artwork as vectors. Rasterizing requires an explicit target.
+            Target::Original | Target::Smart => {
+                Ok((format, self.process(bytes, format, mode, None)?))
+            }
+        }
+    }
+
     pub fn process(
         self,
         bytes: &[u8],
@@ -482,6 +519,10 @@ mod tests {
         w.write_image_data(&[128; 64])?;
         w.finish()?;
         assert!(process(&bytes, Format::Png, Mode::Lossless, Some(Format::Webp)).is_err());
+        let (fmt, out) =
+            Source::Upload.export(&bytes, Format::Png, Mode::Lossless, Target::Smart)?;
+        assert_eq!(fmt, Format::Png);
+        assert!(out.bytes.len() <= bytes.len());
         Ok(())
     }
     #[test]

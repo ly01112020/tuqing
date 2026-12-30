@@ -93,6 +93,15 @@ struct Search {
     mode: Mode,
 }
 impl Search {
+    fn new(mode: Mode, limit: usize) -> Self {
+        Self {
+            mode,
+            limit,
+            width: 0,
+            height: 0,
+            best: None,
+        }
+    }
     fn consider(&mut self, bytes: Vec<u8>, method: &'static str, score: Option<f64>) {
         if bytes.len() < self.limit {
             self.limit = bytes.len();
@@ -133,40 +142,11 @@ pub(super) fn process(
         "JPEG 不支持像素无损，请更换输出格式或压缩模式"
     );
     let original = (src == dst).then_some(bytes);
-    let mut search = Search {
-        best: None,
-        limit: original.map_or(usize::MAX, <[u8]>::len),
-        width: 0,
-        height: 0,
-        mode,
-    };
+    let mut search = Search::new(mode, original.map_or(usize::MAX, <[u8]>::len));
     if src == Format::Png && dst == Format::Png {
         search.png(&decode_png(bytes, source)?)?;
     } else {
-        let mut image = match src {
-            Format::Svg => super::svg::rasterize(bytes, source)?,
-            Format::Png => {
-                let p = decode_png(bytes, source)?;
-                p.check_export_color()?;
-                Raster {
-                    width: p.w,
-                    height: p.h,
-                    color: ColorType::Rgba8,
-                    pixels: p
-                        .pixels
-                        .into_iter()
-                        .flat_map(|p| [p.r, p.g, p.b, p.a])
-                        .collect(),
-                    icc: p.info.icc_profile.map(|v| v.into_owned()),
-                    exif: p.info.exif_metadata.map(|v| v.into_owned()),
-                    xmp: None,
-                }
-            }
-            Format::Heic | Format::Heif | Format::Avif => {
-                super::heif::decode(bytes, src, source, mode == Mode::Lossless)?
-            }
-            _ => Raster::decode(bytes, src, source)?,
-        };
+        let mut image = load(bytes, src, mode, source)?;
         if src != dst {
             image = image.convert(dst)?;
         }
@@ -179,7 +159,89 @@ pub(super) fn process(
     search.finish(original)
 }
 
+fn from_png(p: Picture) -> Result<Raster> {
+    p.check_export_color()?;
+    Ok(Raster {
+        width: p.w,
+        height: p.h,
+        color: ColorType::Rgba8,
+        pixels: p
+            .pixels
+            .into_iter()
+            .flat_map(|p| [p.r, p.g, p.b, p.a])
+            .collect(),
+        icc: p.info.icc_profile.map(|v| v.into_owned()),
+        exif: p.info.exif_metadata.map(|v| v.into_owned()),
+        xmp: None,
+    })
+}
+
+fn load(bytes: &[u8], src: Format, mode: Mode, source: Source) -> Result<Raster> {
+    match src {
+        Format::Svg => super::svg::rasterize(bytes, source),
+        Format::Png => from_png(decode_png(bytes, source)?),
+        Format::Heic | Format::Heif | Format::Avif => {
+            super::heif::decode(bytes, src, source, mode == Mode::Lossless)
+        }
+        _ => Raster::decode(bytes, src, source),
+    }
+}
+
+// Every candidate must be measured against the same decoded input. Never
+// transcode an already compressed winner, or compare a format to itself twice.
+pub(super) fn smart(
+    bytes: &[u8],
+    src: Format,
+    mode: Mode,
+    source: Source,
+) -> Result<(Format, Compressed)> {
+    let mut original = Search::new(mode, bytes.len());
+    let raster = if src == Format::Png {
+        let picture = decode_png(bytes, source)?;
+        original.png(&picture)?;
+        from_png(picture)
+    } else {
+        let image = load(bytes, src, mode, source)?;
+        if src == Format::Jpeg && mode == Mode::Lossless {
+            // The unchanged JPEG itself is eligible, but re-encoding it is not.
+            (original.width, original.height) = image.display_dimensions();
+        } else {
+            original.raster(&image, src)?;
+        }
+        Ok(image)
+    };
+    let mut output = src;
+    let mut best = original.finish(Some(bytes))?;
+    // Both web formats use the same orientation-corrected, unflattened pixels.
+    // Non-exportable profiles can still be safely optimized in the source format.
+    if let Ok(image) = raster.and_then(|p| p.convert(Format::Webp)) {
+        for dst in [Format::Webp, Format::Avif] {
+            if dst == src {
+                continue;
+            }
+            let mut candidate = Search::new(mode, usize::MAX);
+            // Optional encoders have their own limits (e.g. WebP dimensions).
+            if candidate.raster(&image, dst).is_ok()
+                && let Some(smaller) = candidate.best
+                && smaller.bytes.len() < best.bytes.len()
+            {
+                output = dst;
+                best = smaller;
+            }
+        }
+    }
+    Ok((output, best))
+}
+
 impl Raster {
+    fn display_dimensions(&self) -> (u32, u32) {
+        if self.orientation().to_exif() >= 5 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
     fn pixel(&self, i: usize) -> [u8; 4] {
         let n = self.color.bytes_per_pixel() as usize;
         match &self.pixels[i * n..i * n + n] {
@@ -327,26 +389,29 @@ impl Search {
     }
 
     fn raster(&mut self, p: &Raster, dst: Format) -> Result<()> {
-        (self.width, self.height) = if p.orientation().to_exif() >= 5 {
-            (p.height, p.width)
-        } else {
-            (p.width, p.height)
-        };
+        (self.width, self.height) = p.display_dimensions();
         if dst.is_heif() {
             return self.heif(p, dst);
         }
+        let mut exact_webp_size = None;
         if dst == Format::Webp {
-            let exact = p.webp(None, 100)?;
+            let exact = p.webp(None, 100, true)?;
+            exact_webp_size = Some(exact.len());
             let competitive = exact.len() / 2 <= self.limit && exact.len() <= p.pixels.len() / 2;
             self.raster_candidate(p, dst, exact, "WebP 像素无损", true)?;
             if self.mode == Mode::Lossless {
                 return Ok(());
             }
             // Avoid multiple slow VP8L passes for photographic data.
-            if competitive {
+            if competitive && u64::from(p.width) * u64::from(p.height) <= 1_000_000 {
                 for near in [85, 65] {
-                    if !self.raster_candidate(p, dst, p.webp(None, near)?, "WebP 近无损", false)?
-                    {
+                    if !self.raster_candidate(
+                        p,
+                        dst,
+                        p.webp(None, near, true)?,
+                        "WebP 近无损",
+                        false,
+                    )? {
                         break;
                     }
                 }
@@ -363,12 +428,16 @@ impl Search {
                     false,
                 )
             } else {
-                self.raster_candidate(p, dst, p.webp(Some(q), 100)?, "WebP 感知压缩", false)
+                self.raster_candidate(p, dst, p.webp(Some(q), 100, full)?, "WebP 感知压缩", false)
             }
         };
         // Search for the lowest passing quality for each sampling strategy.
         for full in [true, false] {
-            if !full && (dst != Format::Jpeg || p.color == ColorType::L8) {
+            if !full
+                && (p.color == ColorType::L8
+                    || (dst == Format::Webp
+                        && u64::from(p.width) * u64::from(p.height) > 1_000_000))
+            {
                 break;
             }
             let (mut lo, mut hi) = (40u8, 100u8);
@@ -390,50 +459,130 @@ impl Search {
                 q = lo + (hi - lo).div_ceil(2);
             }
         }
-        Ok(())
-    }
-
-    fn heif(&mut self, p: &Raster, dst: Format) -> Result<()> {
-        use heifer::EncodeFormat::{Lossless, Ycbcr420, Ycbcr444};
-        let method = match dst {
-            Format::Avif => "AVIF · AV1",
-            _ => "HEIF · HEVC",
-        };
-        let quality = match self.mode {
-            Mode::High => 85,
-            Mode::Balanced => 70,
-            Mode::Extreme => 52,
-            Mode::Lossless => 100,
-        };
-        // A transparent edge must survive exactly. Do not lower the alpha quality to
-        // meet a file size target. Full chroma is also safer for small coloured type.
-        let transparent =
-            p.color == ColorType::Rgba8 && p.pixels.as_chunks::<4>().0.iter().any(|v| v[3] != 255);
-        if self.mode != Mode::Lossless && !transparent {
-            for sampling in [Ycbcr420, Ycbcr444] {
-                let mut lo = 15;
-                let mut hi = 100;
-                let mut q = quality;
-                for _ in 0..3 {
-                    let bytes = p.encode_heif(dst, sampling, q)?;
-                    if self.raster_candidate(p, dst, bytes, method, false)? {
-                        hi = q;
-                    } else {
-                        lo = q;
-                        if sampling == Ycbcr420 && lo >= quality {
-                            break;
-                        }
+        // VP8 chroma subsampling can fail the local edge guard even at Q100.
+        // Try a bounded RGB rounding step with VP8L, never round alpha.
+        if exact_webp_size == Some(self.limit)
+            && self.best.is_some()
+            && u64::from(p.width) * u64::from(p.height) <= 1_000_000
+        {
+            let mut rounded = Raster {
+                pixels: p.pixels.clone(),
+                color: p.color,
+                width: p.width,
+                height: p.height,
+                icc: p.icc.clone(),
+                exif: p.exif.clone(),
+                xmp: p.xmp.clone(),
+            };
+            for step in [4u16, 8, 16] {
+                let stride = p.color.bytes_per_pixel() as usize;
+                for (dst, src) in rounded
+                    .pixels
+                    .chunks_exact_mut(stride)
+                    .zip(p.pixels.chunks_exact(stride))
+                {
+                    for i in 0..3 {
+                        dst[i] = (((u16::from(src[i]) + step / 2) / step) * step).min(255) as u8;
                     }
-                    q = lo + (hi - lo) / 2;
                 }
-                if self.best.is_some() {
+                if !self.raster_candidate(
+                    p,
+                    dst,
+                    rounded.webp(None, 100, true)?,
+                    "WebP 真彩近无损",
+                    false,
+                )? {
                     break;
                 }
             }
         }
-        if self.best.is_none() || p.width as u64 * p.height as u64 <= 65536 {
-            let bytes = p.encode_heif(dst, Lossless, 100)?;
-            self.raster_candidate(p, dst, bytes, method, true)?;
+        Ok(())
+    }
+
+    fn heif(&mut self, p: &Raster, dst: Format) -> Result<()> {
+        use heifer::{
+            EncodeFormat::{Lossless, Ycbcr420, Ycbcr444},
+            EncodeSpeed::{Fast, Medium},
+        };
+        let avif = dst == Format::Avif;
+        let transparent =
+            p.color == ColorType::Rgba8 && p.pixels.as_chunks::<4>().0.iter().any(|v| v[3] != 255);
+        let exact = |search: &mut Self, bytes| {
+            search.raster_candidate(
+                p,
+                dst,
+                bytes,
+                if avif {
+                    "AVIF 像素无损"
+                } else {
+                    "HEIF 像素无损"
+                },
+                true,
+            )
+        };
+        let layers = if self.mode == Mode::Lossless || transparent {
+            let bytes = p.encode_heif(dst, Lossless, 100, Fast)?;
+            let layers = if avif && self.mode != Mode::Lossless {
+                Some(super::heif::AvifLayers::new(p, &bytes)?)
+            } else {
+                None
+            };
+            exact(self, bytes)?;
+            if layers.is_none() {
+                return Ok(());
+            }
+            layers
+        } else {
+            None
+        };
+        let method = match (avif, transparent) {
+            (true, true) => "AVIF · 透明通道无损",
+            (true, false) => "AVIF · AV1",
+            _ => "HEIF · HEVC",
+        };
+        let area = u64::from(p.width) * u64::from(p.height);
+        let speed = if avif { Medium } else { Fast };
+        let attempts = if area > 4_000_000 {
+            4
+        } else if avif {
+            6
+        } else {
+            4
+        };
+        // 4:2:0 can pass at a higher Q even if the first trial fails. Search
+        // both sampling families before falling back to a much larger exact file.
+        for sampling in [Ycbcr420, Ycbcr444] {
+            let (mut lo, mut hi) = (15u8, 101u8);
+            let mut q = match self.mode {
+                Mode::High => 90,
+                Mode::Balanced => 78,
+                Mode::Extreme => 60,
+                Mode::Lossless => unreachable!(),
+            };
+            for step in 0..attempts {
+                let bytes = match &layers {
+                    Some(layers) => layers.encode(sampling, q, speed)?,
+                    None => p.encode_heif(dst, sampling, q, speed)?,
+                };
+                if self.raster_candidate(p, dst, bytes, method, false)? {
+                    hi = q;
+                } else {
+                    lo = q;
+                }
+                if hi - lo <= 1 {
+                    break;
+                }
+                q = if hi == 101 && step + 2 == attempts {
+                    100
+                } else if lo == 78 && hi == 101 {
+                    88
+                } else {
+                    lo + (hi - lo) / 2
+                };
+            }
+        }
+        if layers.is_none() && (self.best.is_none() && self.limit == usize::MAX || area <= 65536) {
+            exact(self, p.encode_heif(dst, Lossless, 100, Fast)?)?;
         }
         Ok(())
     }
@@ -474,6 +623,137 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::Target;
+
+    // Re-read files written by a batch, pairing each source with a uniquely
+    // named result. The two directories must have matching stems.
+    #[test]
+    #[ignore = "set TUQING_ORIGINALS and TUQING_OUTPUTS to matching image folders"]
+    fn verify_exports() -> Result<()> {
+        use std::{env, fs, path::Path};
+        let files = |var: &str| -> Result<std::collections::BTreeMap<_, _>> {
+            let mut files = std::collections::BTreeMap::new();
+            for entry in fs::read_dir(env::var_os(var).context("missing image directory")?)? {
+                let path = entry?.path();
+                if path.is_file() && Format::from_path(&path).is_some() {
+                    let key = path.file_stem().unwrap().to_owned();
+                    ensure!(files.insert(key, path).is_none(), "ambiguous image name");
+                }
+            }
+            Ok(files)
+        };
+        let sources = files("TUQING_ORIGINALS")?;
+        let results = files("TUQING_OUTPUTS")?;
+        ensure!(
+            !sources.is_empty() && sources.keys().eq(results.keys()),
+            "batch mismatch"
+        );
+        let read = |path: &Path| -> Result<Raster> {
+            let fmt = Format::from_path(path).unwrap();
+            load(&fs::read(path)?, fmt, Mode::Balanced, Source::Local)?.convert(Format::Webp)
+        };
+        for (key, src) in sources {
+            let dest = &results[&key];
+            let (a, b) = (read(&src)?, read(dest)?);
+            ensure!(
+                (a.width, a.height, &a.icc) == (b.width, b.height, &b.icc),
+                "geometry or ICC changed: {key:?}"
+            );
+            let score = assess(
+                Mode::Balanced,
+                a.width,
+                a.height,
+                |i| a.pixel(i),
+                |i| b.pixel(i),
+            )?
+            .with_context(|| format!("quality or alpha failed: {key:?}"))?;
+            if Format::from_path(dest) == Some(Format::Svg) {
+                assert_eq!(a.pixels, b.pixels);
+            }
+            println!("verified\t{}\t{score:.5}", key.to_string_lossy());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smart_selects_the_smallest_valid_single_generation_export() -> Result<()> {
+        let bytes = include_bytes!("../../assets/yangmei-96.png");
+        for mode in [Mode::Balanced, Mode::Lossless] {
+            let (format, out) = Source::Local.export(bytes, Format::Png, mode, Target::Smart)?;
+            let mut candidates = Vec::new();
+            for dst in [Format::Png, Format::Webp, Format::Avif] {
+                let result = process(bytes, Format::Png, mode, dst, Source::Local)?;
+                candidates.push((dst, result.bytes));
+            }
+            let (expected, smallest) = candidates.iter().min_by_key(|(_, b)| b.len()).unwrap();
+            assert_eq!(format, *expected);
+            assert_eq!(&out.bytes, smallest);
+            assert!(out.bytes.len() <= bytes.len());
+            let src = load(bytes, Format::Png, mode, Source::Local)?;
+            let dst = load(&out.bytes, format, mode, Source::Local)?;
+            assert_eq!(src.display_dimensions(), dst.display_dimensions());
+            for i in 0..(src.width * src.height) as usize {
+                assert_eq!(src.pixel(i)[3], dst.pixel(i)[3]);
+                if mode == Mode::Lossless {
+                    assert_eq!(src.pixel(i), dst.pixel(i));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smart_preserves_vectors_and_rejects_invalid_files() -> Result<()> {
+        let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle r="10"/></svg>"#;
+        let (fmt, out) = Source::Upload.export(svg, Format::Svg, Mode::Balanced, Target::Smart)?;
+        assert_eq!(fmt, Format::Svg);
+        assert!(out.bytes.len() <= svg.len());
+        assert!(
+            Source::Local
+                .export(b"bad", Format::Jpeg, Mode::Lossless, Target::Smart)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn avif_preserves_every_alpha_value_while_compressing_rgb() -> Result<()> {
+        let pixels: Vec<_> = (0..129 * 95)
+            .flat_map(|i| {
+                [
+                    (i % 129 * 2) as u8,
+                    (i / 129 * 2) as u8,
+                    65,
+                    (i % 256) as u8,
+                ]
+            })
+            .collect();
+        let mut bytes = vec![];
+        let mut enc = png::Encoder::new(&mut bytes, 129, 95);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header()?.write_image_data(&pixels)?;
+        let exact = process(
+            &bytes,
+            Format::Png,
+            Mode::Lossless,
+            Format::Avif,
+            Source::Local,
+        )?;
+        let out = process(&bytes, Format::Png, Mode::High, Format::Avif, Source::Local)?;
+        assert!(out.bytes.len() < exact.bytes.len());
+        assert!(out.score.unwrap() >= Mode::High.min_score());
+        let decoded = Raster::decode(&out.bytes, Format::Avif, Source::Local)?;
+        assert_eq!((decoded.width, decoded.height), (129, 95));
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .all(|(i, src)| src[3] == decoded.pixel(i)[3])
+        );
+        Ok(())
+    }
     #[test]
     fn subsampling_candidates_are_distinct_even_at_high_quality() -> Result<()> {
         let raster = Raster {

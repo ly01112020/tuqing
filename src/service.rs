@@ -21,7 +21,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::codec::{Format, Mode, Source};
+use crate::codec::{Format, Mode, Source, Target};
 const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
 const PORT: u16 = 8787;
@@ -201,14 +201,11 @@ async fn compress(
     let mode =
         Mode::parse(&mode).ok_or_else(|| (StatusCode::BAD_REQUEST, "未知压缩模式".to_owned()))?;
     let target = match request.uri().query() {
-        None => None,
-        Some(query) => Some(
-            query
-                .strip_prefix("to=")
-                .and_then(Format::from_extension)
-                .filter(|f| *f != Format::Svg)
-                .ok_or_else(|| (StatusCode::BAD_REQUEST, "不支持的输出格式".to_owned()))?,
-        ),
+        None => Target::Original,
+        Some(query) => query
+            .strip_prefix("to=")
+            .and_then(Target::parse)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "不支持的输出格式".to_owned()))?,
     };
     let format = Format::from_extension(&extension).ok_or_else(|| {
         (
@@ -217,9 +214,9 @@ async fn compress(
         )
     })?;
     let (bytes, permit) = upload(capacity, request).await?;
-    let result = tokio::task::spawn_blocking(move || {
+    let (output, result) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        Source::Upload.process(&bytes, format, mode, target)
+        Source::Upload.export(&bytes, format, mode, target)
     })
     .await
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "图片处理失败".into()))?
@@ -229,7 +226,7 @@ async fn compress(
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(target.unwrap_or(format).mime()),
+        HeaderValue::from_static(output.mime()),
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
@@ -239,7 +236,7 @@ async fn compress(
     headers.insert("x-image-height", result.height.into());
     headers.insert(
         "x-output-extension",
-        HeaderValue::from_static(target.unwrap_or(format).extension()),
+        HeaderValue::from_static(output.extension()),
     );
     if let Some(score) = result.score {
         headers.insert(
@@ -277,6 +274,28 @@ mod tests {
             String::from_utf8(bytes[..end].to_vec()).unwrap(),
             bytes[end..].to_vec(),
         )
+    }
+
+    #[test]
+    fn smart_upload_headers_describe_the_winning_bytes() -> Result<()> {
+        let server = Service::bind(Ipv4Addr::LOCALHOST, 0)?;
+        let input = include_bytes!("../assets/yangmei-96.png");
+        let (fmt, expected) =
+            Source::Upload.export(input, Format::Png, Mode::Balanced, Target::Smart)?;
+        let (headers, body) = request(
+            &server,
+            "POST /compress/balanced/png?to=smart",
+            &format!(
+                "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
+                input.len()
+            ),
+            input,
+        );
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(headers.contains(&format!("content-type: {}", fmt.mime())));
+        assert!(headers.contains(&format!("x-output-extension: {}", fmt.extension())));
+        assert_eq!(body, expected.bytes);
+        Ok(())
     }
 
     #[test]

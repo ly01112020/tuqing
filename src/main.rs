@@ -3,7 +3,7 @@ mod codec;
 #[cfg(windows)]
 mod picker;
 mod service;
-use codec::{Format, Mode};
+use codec::{Format, Mode, Target};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -119,7 +119,7 @@ fn stage_paths(queue: &mut Vec<Queued>, paths: Vec<PathBuf>) -> usize {
     skipped
 }
 
-type Job = (Input, Mode, Option<Format>);
+type Job = (Input, Mode, Target);
 
 // Keep pending work on the UI thread. A pause or stop never interrupts a file write.
 #[derive(Default)]
@@ -151,7 +151,7 @@ fn prepare(
     queue: Vec<Queued>,
     mode: Mode,
     recursive: bool,
-    target: Option<Format>,
+    target: Target,
 ) -> (Vec<Job>, Vec<Value>) {
     let mut jobs = Vec::new();
     let mut errors = Vec::new();
@@ -267,14 +267,14 @@ fn save(input: &Input, bytes: &[u8], target: Option<Format>) -> Result<PathBuf> 
     anyhow::bail!("同名文件过多")
 }
 
-fn compress(input: &Input, mode: Mode, target: Option<Format>) -> Result<(Value, PathBuf)> {
+fn compress(input: &Input, mode: Mode, target: Target) -> Result<(Value, PathBuf)> {
     let path = &input.path;
     let format =
         Format::from_path(path).context("请选择 PNG、JPEG、WebP、HEIC、HEIF、AVIF 或 SVG 图片")?;
     ensure!(path.is_file(), "请选择图片文件");
     let bytes = fs::read(path)?;
-    let conversion = target.filter(|t| *t != format);
-    let result = codec::process(&bytes, format, mode, conversion)?;
+    let (output, result) = codec::Source::Local.export(&bytes, format, mode, target)?;
+    let conversion = (output != format).then_some(output);
     let saved = conversion.is_some() || result.bytes.len() < bytes.len();
     let dest = if saved {
         save(input, &result.bytes, conversion)?
@@ -283,7 +283,7 @@ fn compress(input: &Input, mode: Mode, target: Option<Format>) -> Result<(Value,
     };
     let mode_name = mode_label(mode);
     let row = json!({"name":input.label(),"w":result.width,"h":result.height,
-        "output":target.unwrap_or(format).name(),"score":result.score,
+        "output":output.name(),"score":result.score,
         "ow":result.width,"oh":result.height,"saved":saved,"mode":mode_name,"format":format.name(),
         "before":bytes.len(),"after":result.bytes.len(),"method":result.method,"dest":dest.to_string_lossy()});
     Ok((row, dest))
@@ -306,7 +306,7 @@ enum Msg {
     Open(usize),
     Retry(usize, Mode),
     Mode(Mode),
-    Target(Option<Format>),
+    Target(Target),
     Progress(String),
     Done(Value, Option<(Input, PathBuf)>),
 }
@@ -417,15 +417,10 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 "clear-history" => Msg::ClearHistory,
                 "recursive" => Msg::Recursive(true),
                 "flat" => Msg::Recursive(false),
-                "to:original" => Msg::Target(None),
-                "to:png" => Msg::Target(Some(Format::Png)),
-                "to:jpg" => Msg::Target(Some(Format::Jpeg)),
-                "to:webp" => Msg::Target(Some(Format::Webp)),
-                "to:heic" => Msg::Target(Some(Format::Heic)),
-                "to:heif" => Msg::Target(Some(Format::Heif)),
-                "to:avif" => Msg::Target(Some(Format::Avif)),
                 s => {
-                    if let Some(mode) = Mode::parse(s) {
+                    if let Some(target) = s.strip_prefix("to:").and_then(Target::parse) {
+                        Msg::Target(target)
+                    } else if let Some(mode) = Mode::parse(s) {
                         Msg::Mode(mode)
                     } else if let Some(id) = s.strip_prefix("open:").and_then(|x| x.parse().ok()) {
                         Msg::Open(id)
@@ -461,7 +456,7 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
     let mut queue = Vec::new();
     let mut recursive = true;
     let mut mode = Mode::default();
-    let mut target = None;
+    let mut target = Target::Original;
     let mut batch = Batch::default();
     let mut scanning = false;
     let mut service: Option<service::Service> = None;
@@ -643,17 +638,17 @@ fn main() -> Result<()> {
     if args.peek().is_some_and(|s| s == "--batch") {
         args.next();
         let mut mode = Mode::default();
-        let mut target = None;
+        let mut target = Target::Original;
         while let Some(flag) = args.peek().and_then(|v| v.to_str()) {
             match flag {
                 "--to" => {
                     args.next();
-                    target = Some(
-                        args.next()
-                            .and_then(|ext| ext.to_str().and_then(Format::from_extension))
-                            .filter(|t| *t != Format::Svg)
-                            .context("请使用 --to png、jpg、webp、heic、heif 或 avif")?,
-                    );
+                    target = args
+                        .next()
+                        .and_then(|ext| ext.to_str().and_then(Target::parse))
+                        .context(
+                            "请使用 --to original、smart、png、jpg、webp、heic、heif 或 avif",
+                        )?;
                     continue;
                 }
                 "--" => {
@@ -706,7 +701,7 @@ mod tests {
         for name in ["one", "two", "three"] {
             batch
                 .waiting
-                .push_back((Input::single(name.into()), Mode::High, None));
+                .push_back((Input::single(name.into()), Mode::High, Target::Original));
         }
         batch.dispatch(&tx);
         assert_eq!(rx.try_recv().unwrap().0.path, Path::new("one"));
@@ -730,7 +725,7 @@ mod tests {
         let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="9"/></svg>"#;
         fs::write(&input.path, svg)?;
         for name in ["图标.jpg", "图标 (2).jpg"] {
-            let (row, dest) = compress(&input, Mode::Balanced, Some(Format::Jpeg))?;
+            let (row, dest) = compress(&input, Mode::Balanced, Target::Fixed(Format::Jpeg))?;
             assert_eq!(dest, d.path().join("已压缩").join(name));
             assert_eq!(row["saved"], true);
             assert!(dest.metadata()?.len() > svg.len() as u64);
@@ -806,7 +801,11 @@ mod tests {
         }
         let path = d.path().join("test.png");
         fs::write(&path, &bytes)?;
-        let (row, file) = compress(&Input::single(path.clone()), Mode::Lossless, None)?;
+        let (row, file) = compress(
+            &Input::single(path.clone()),
+            Mode::Lossless,
+            Target::Original,
+        )?;
         assert_eq!(row["saved"], false);
         assert_eq!(row["ow"], 1);
         assert_eq!(file, path);

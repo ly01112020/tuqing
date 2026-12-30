@@ -3,7 +3,10 @@ use super::{Format, Source, jpeg_webp::Raster};
 use anyhow::{Context, Result, ensure};
 use heifer::{EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, FileKind, Options};
 use heifer_av1_dec::{ObuType, SequenceHeader, obus};
-use heifer_isobmff::boxes::{ColorInfo, Property};
+use heifer_isobmff::{
+    boxes::{Av1Config, ColorInfo, Property},
+    writer::{Av1ImageSpec, HeifWriter},
+};
 use image::ColorType;
 
 fn sequence_range(data: &[u8]) -> Result<Option<bool>> {
@@ -113,12 +116,86 @@ pub(super) fn decode(bytes: &[u8], format: Format, source: Source, exact: bool) 
     })
 }
 
+// heifer 1.12 links alpha quality to colour quality. Reuse the exact AV1
+// alpha item from our own lossless encode across all RGB trials. Only mux
+// locally encoded items, never copy auxiliary data from an input file.
+pub(super) struct AvifLayers {
+    rgb: Raster,
+    config: Av1Config,
+    alpha: Vec<u8>,
+}
+
+impl AvifLayers {
+    pub(super) fn new(p: &Raster, exact: &[u8]) -> Result<Self> {
+        let file = heifer::HeifFile::parse(exact)?;
+        let aux = file.auxiliary_items(file.primary_id);
+        ensure!(aux.len() == 1, "AVIF 透明通道缺失");
+        let config = file
+            .av1_config(aux[0])?
+            .filter(|c| c.monochrome)
+            .context("AVIF 透明通道无效")?;
+        Ok(Self {
+            rgb: Raster {
+                width: p.width,
+                height: p.height,
+                color: ColorType::Rgb8,
+                pixels: p
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|v| [v[0], v[1], v[2]])
+                    .collect(),
+                icc: p.icc.clone(),
+                exif: None,
+                xmp: None,
+            },
+            config,
+            alpha: file.item_data(aux[0])?.into_owned(),
+        })
+    }
+
+    pub(super) fn encode(
+        &self,
+        sampling: EncodeFormat,
+        quality: u8,
+        speed: EncodeSpeed,
+    ) -> Result<Vec<u8>> {
+        let bytes = self
+            .rgb
+            .encode_heif(Format::Avif, sampling, quality, speed)?;
+        let file = heifer::HeifFile::parse(&bytes)?;
+        let id = file.primary_id;
+        let (w, h) = (self.rgb.width, self.rgb.height);
+        let config = file.av1_config(id)?.context("AVIF 颜色通道无效")?;
+        let data = file.item_data(id)?;
+        let mut spec = Av1ImageSpec::new(w, h, config, &data);
+        spec.color = file
+            .item_properties(id)?
+            .find_map(|property| match property {
+                Property::Color(color @ ColorInfo::Nclx { .. }) => Some(color.clone()),
+                _ => None,
+            });
+        let mut writer = HeifWriter::new();
+        let main = writer.add_av1_image(&spec);
+        if let Some(icc) = &self.rgb.icc {
+            writer.add_icc_profile(main, icc);
+        }
+        writer.add_av1_alpha(
+            main,
+            &Av1ImageSpec::new(w, h, self.config.clone(), &self.alpha),
+        );
+        Ok(writer.finish())
+    }
+}
+
 impl Raster {
     pub(super) fn encode_heif(
         &self,
         dst: Format,
         sampling: EncodeFormat,
         quality: u8,
+        speed: EncodeSpeed,
     ) -> Result<Vec<u8>> {
         let codec = match dst {
             Format::Avif => EncodeCodec::Av1,
@@ -128,7 +205,7 @@ impl Raster {
         let options = EncodeOptions::new()
             .with_codec(codec)
             .with_format(sampling)
-            .with_speed(EncodeSpeed::Fast)
+            .with_speed(speed)
             .with_quality(quality);
         let output = if let Some(profile) = &self.icc {
             let mut metadata = heifer::Metadata::new();

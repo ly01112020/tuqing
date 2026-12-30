@@ -107,7 +107,7 @@ impl Raster {
         Ok(out)
     }
 
-    pub(super) fn webp(&self, quality: Option<u8>, near: i32) -> Result<Vec<u8>> {
+    pub(super) fn webp(&self, quality: Option<u8>, near: i32, sharp: bool) -> Result<Vec<u8>> {
         let import: unsafe extern "C" fn(*mut webp::WebPPicture, *const u8, i32) -> i32 =
             match self.color {
                 ColorType::Rgb8 => webp::WebPPictureImportRGB,
@@ -134,16 +134,17 @@ impl Raster {
         config.exact = 1; // Preserve RGB under fully transparent pixels in lossless mode.
         config.quality = f32::from(quality.unwrap_or(75));
         config.thread_level = i32::from(self.width * self.height > 1_000_000);
-        config.method = if self.width * self.height <= 1_000_000 || quality.is_some_and(|q| q >= 97)
-        {
-            6
-        } else if quality.is_some() {
-            4
-        } else {
-            5
+        // Exhaustive VP8L searches dominate batch latency on phone photos.
+        // Effort affects size and CPU cost, not the lossless pixel guarantee.
+        let large = self.width * self.height > 1_000_000;
+        config.method = match quality {
+            None if large => 1,
+            None => 4,
+            Some(q) if large && q < 97 => 4,
+            Some(_) => 6,
         };
         config.near_lossless = near;
-        config.use_sharp_yuv = 1;
+        config.use_sharp_yuv = i32::from(sharp);
         let mut picture = webp::WebPPicture::new()
             .ok()
             .context("无法创建 WebP 图片")?;

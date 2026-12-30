@@ -99,3 +99,42 @@ fn output_flag_keeps_first_path_and_accepts_other_flags() {
         assert_eq!(fs::read(dir.path().join("杨梅.png")).unwrap(), bytes);
     }
 }
+
+#[test]
+fn smart_batch_matches_the_smallest_export_and_keeps_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = include_bytes!("../assets/yangmei-96.png");
+    let run = |target: &str| {
+        let folder = dir.path().join(target);
+        fs::create_dir(&folder).unwrap();
+        let src = folder.join("封面.png");
+        fs::write(&src, bytes).unwrap();
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_tuqing"))
+                .args(["--batch", "--to", target])
+                .arg(&folder)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        let out = folder.join("已压缩");
+        let file = if out.exists() {
+            fs::read_dir(out).unwrap().next().unwrap().unwrap().path()
+        } else {
+            src
+        };
+        (
+            file.extension().unwrap().to_owned(),
+            fs::read(file).unwrap(),
+        )
+    };
+    let expected = ["original", "webp", "avif"]
+        .map(run)
+        .into_iter()
+        .min_by_key(|(_, b)| b.len())
+        .unwrap();
+    let actual = run("smart");
+    assert_eq!(actual, expected);
+    assert!(actual.1.len() <= bytes.len());
+}
