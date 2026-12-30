@@ -6,10 +6,11 @@ use std::{collections::HashMap, path::Path};
 
 mod jpeg_webp;
 mod svg;
+mod visual;
 
 pub const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Format {
     Png,
     Jpeg,
@@ -53,23 +54,42 @@ impl Format {
             Self::Svg => "image/svg+xml",
         }
     }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+            Self::Svg => "svg",
+        }
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub enum Mode {
+    Visual,
     Smart,
     Compact,
     Lossless,
 }
 
 pub struct Compressed {
+    pub score: Option<f64>,
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub method: &'static str,
 }
 
-pub fn compress(bytes: &[u8], format: Format, mode: Mode) -> Result<Compressed> {
+pub fn process(
+    bytes: &[u8],
+    format: Format,
+    mode: Mode,
+    target: Option<Format>,
+) -> Result<Compressed> {
+    let target = target.unwrap_or(format);
+    if target != format || (mode == Mode::Visual && format != Format::Svg) {
+        return visual::process(bytes, format, mode, target);
+    }
     match format {
         Format::Svg => return svg::compress(bytes),
         Format::Jpeg | Format::Webp => return jpeg_webp::compress(bytes, format, mode),
@@ -84,6 +104,7 @@ pub fn compress(bytes: &[u8], format: Format, mode: Mode) -> Result<Compressed> 
         "无损校验未通过"
     );
     Ok(Compressed {
+        score: None,
         bytes,
         width: image.w,
         height: image.h,
@@ -231,6 +252,9 @@ impl Picture {
     }
 
     fn palette(&self, colors: u32, compact: bool) -> Result<Vec<u8>> {
+        self.quantize(colors, compact, if compact { 0.5 } else { 0.75 })
+    }
+    fn quantize(&self, colors: u32, compact: bool, dither: f32) -> Result<Vec<u8>> {
         let mut attr = imagequant::new();
         attr.set_speed(3)?;
         if compact {
@@ -241,7 +265,7 @@ impl Picture {
         attr.set_max_colors(colors)?;
         let mut im = attr.new_image_borrowed(&self.pixels, self.w as usize, self.h as usize, 0.)?;
         let mut q = attr.quantize(&mut im)?;
-        q.set_dithering_level(if compact { 0.5 } else { 0.75 })?;
+        q.set_dithering_level(dither)?;
         let (pal, idx) = q.remapped(&mut im)?;
         self.encode(&idx, Some(&pal))
     }
@@ -387,6 +411,52 @@ impl Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visual_transcodes_every_raster_pair() -> Result<()> {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="32" height="48" fill="red"/></svg>"#;
+        for src in [Format::Png, Format::Jpeg, Format::Webp] {
+            let first = process(svg, Format::Svg, Mode::Visual, Some(src))?;
+            let signature = |f| match f {
+                Format::Png => image::ImageFormat::Png,
+                Format::Jpeg => image::ImageFormat::Jpeg,
+                _ => image::ImageFormat::WebP,
+            };
+            assert_eq!(image::guess_format(&first.bytes)?, signature(src));
+            for dst in [Format::Png, Format::Jpeg, Format::Webp] {
+                let out = process(&first.bytes, src, Mode::Visual, Some(dst))?;
+                assert_eq!(image::guess_format(&out.bytes)?, signature(dst));
+                let check = if dst == Format::Png {
+                    let p = decode(&out.bytes)?;
+                    image::RgbaImage::from_fn(p.w, p.h, |x, y| {
+                        let v = p.pixels[(y * p.w + x) as usize];
+                        image::Rgba([v.r, v.g, v.b, v.a])
+                    })
+                } else {
+                    image::load_from_memory(&out.bytes)?.to_rgba8()
+                };
+                assert_eq!(check.dimensions(), (64, 48));
+                assert!(check[(8, 8)][0] > 245 && check[(8, 8)][1] < 10);
+                if src == Format::Jpeg || dst == Format::Jpeg {
+                    assert!(check[(60, 40)].0.iter().all(|&x| x > 245));
+                } else {
+                    assert_eq!(check[(60, 40)][3], 0)
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn visual_keeps_alpha_and_never_expands() -> Result<()> {
+        let bytes = include_bytes!("../assets/yangmei-96.png");
+        let out = process(bytes, Format::Png, Mode::Visual, None)?;
+        assert!(out.bytes.len() <= bytes.len());
+        assert!(out.bytes == bytes || out.score.is_some_and(|score| score >= 90.));
+        let a = decode(bytes)?;
+        let b = decode(&out.bytes)?;
+        assert!(a.pixels.iter().zip(b.pixels).all(|(p, q)| p.a == q.a));
+        assert!(process(bytes, Format::Png, Mode::Lossless, Some(Format::Jpeg)).is_err());
+        Ok(())
+    }
     fn fixture() -> Picture {
         let pixels = (0..4096u32)
             .map(|i| RGBA::new((i / 16) as u8, (i % 256) as u8, 205, (i % 64 * 4) as u8))

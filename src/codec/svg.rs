@@ -358,6 +358,61 @@ fn clean_attributes(doc: &Document<'_>, refs: &References, edits: &mut Vec<Edit>
     }
 }
 
+pub(super) fn rasterize(bytes: &[u8]) -> Result<super::jpeg_webp::Raster> {
+    use resvg::{tiny_skia, usvg};
+    use std::sync::OnceLock;
+    let doc = parse(std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}'))?;
+    let mut text = false;
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        text |= tag == "text";
+        ensure!(
+            !matches!(
+                tag,
+                "image"
+                    | "feImage"
+                    | "foreignObject"
+                    | "script"
+                    | "animate"
+                    | "animateMotion"
+                    | "animateTransform"
+                    | "set"
+                    | "filter"
+            ) && node.attributes().all(|a| !a.name().starts_with("on")
+                && (a.name() != "href" || a.value().starts_with('#'))),
+            "仅支持独立静态 SVG，暂不转换含外链、嵌入图、滤镜、动画或脚本的文件"
+        );
+    }
+    drop(doc);
+    let mut resolvers = usvg::Resolvers::default();
+    // Never let an uploaded file read resources from the host filesystem.
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    resolvers.image_href.resolve_data = Box::new(|_, _, _, _| None);
+    if text {
+        static FONTS: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+        resolvers.font = FONTS.get_or_init(usvg::FontdbResolver::system);
+    }
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)?;
+    let size = tree.size().to_int_size();
+    let (width, height) = (size.width(), size.height());
+    super::check_dimensions(width, height)?;
+    let mut pixels = tiny_skia::Pixmap::new(width, height).context("无法创建 SVG 画布")?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::identity(),
+        &mut pixels.as_mut(),
+    );
+    Ok(super::jpeg_webp::Raster {
+        width,
+        height,
+        pixels: pixels.take_demultiplied(),
+        color: image::ColorType::Rgba8,
+        icc: None,
+        exif: None,
+        xmp: None,
+    })
+}
+
 pub(super) fn compress(bytes: &[u8]) -> Result<Compressed> {
     let source = std::str::from_utf8(bytes)
         .context("请选择 UTF-8 编码的 SVG 文件")?
@@ -446,6 +501,7 @@ pub(super) fn compress(bytes: &[u8]) -> Result<Compressed> {
     drop(doc);
     parse(&output).context("SVG 压缩结果校验失败")?;
     Ok(Compressed {
+        score: None,
         bytes: output.into_bytes(),
         width,
         height,

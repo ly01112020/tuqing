@@ -11,18 +11,18 @@ use libwebp_sys as webp;
 
 use super::{Compressed, Format, Mode, check_dimensions};
 
-struct Raster {
-    width: u32,
-    height: u32,
-    color: ColorType,
-    pixels: Vec<u8>,
-    icc: Option<Vec<u8>>,
-    exif: Option<Vec<u8>>,
-    xmp: Option<Vec<u8>>,
+pub(super) struct Raster {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) color: ColorType,
+    pub(super) pixels: Vec<u8>,
+    pub(super) icc: Option<Vec<u8>>,
+    pub(super) exif: Option<Vec<u8>>,
+    pub(super) xmp: Option<Vec<u8>>,
 }
 
 impl Raster {
-    fn decode(bytes: &[u8], format: Format) -> Result<Self> {
+    pub(super) fn decode(bytes: &[u8], format: Format) -> Result<Self> {
         let reader = Cursor::new(bytes);
         let mut decoder: Box<dyn ImageDecoder> = match format {
             Format::Jpeg => Box::new(JpegDecoder::new(reader).context("无法读取 JPEG")?),
@@ -59,7 +59,7 @@ impl Raster {
         })
     }
 
-    fn orientation(&self) -> Orientation {
+    pub(super) fn orientation(&self) -> Orientation {
         self.exif
             .as_deref()
             .and_then(|exif| {
@@ -68,7 +68,11 @@ impl Raster {
             .unwrap_or(Orientation::NoTransforms)
     }
 
-    fn encode_jpeg(&self, quality: u8, full_chroma: bool) -> Result<Vec<u8>> {
+    pub(super) fn encode_jpeg(&self, quality: u8, full_chroma: bool) -> Result<Vec<u8>> {
+        ensure!(
+            self.width <= 65535 && self.height <= 65535,
+            "尺寸超出 JPEG 限制"
+        );
         let color = match self.color {
             ColorType::L8 => jpeg_encoder::ColorType::Luma,
             ColorType::Rgb8 => jpeg_encoder::ColorType::Rgb,
@@ -99,6 +103,9 @@ impl Raster {
     }
 
     fn encode_webp(&self, quality: Option<u8>) -> Result<Vec<u8>> {
+        self.webp(quality, 100, false)
+    }
+    pub(super) fn webp(&self, quality: Option<u8>, near: i32, deep: bool) -> Result<Vec<u8>> {
         let import: unsafe extern "C" fn(*mut webp::WebPPicture, *const u8, i32) -> i32 =
             match self.color {
                 ColorType::Rgb8 => webp::WebPPictureImportRGB,
@@ -124,7 +131,14 @@ impl Raster {
         config.lossless = i32::from(quality.is_none());
         config.exact = 1; // Preserve RGB under fully transparent pixels in lossless mode.
         config.quality = f32::from(quality.unwrap_or(75));
-        config.method = if quality.is_some() { 4 } else { 5 };
+        config.method = if deep {
+            6
+        } else if quality.is_some() {
+            4
+        } else {
+            5
+        };
+        config.near_lossless = near;
         config.use_sharp_yuv = 1;
         let mut picture = webp::WebPPicture::new()
             .ok()
@@ -250,6 +264,7 @@ pub(super) fn compress(bytes: &[u8], format: Format, mode: Mode) -> Result<Compr
         (image.width, image.height)
     };
     Ok(Compressed {
+        score: None,
         bytes: out,
         width,
         height,
@@ -299,6 +314,19 @@ mod tests {
             Some(ROTATED)
         );
         assert!(compress(&bytes, Format::Jpeg, Mode::Lossless).is_err());
+        let png = super::super::process(&bytes, Format::Jpeg, Mode::Lossless, Some(Format::Png))?;
+        let img = super::super::decode(&png.bytes)?;
+        assert_eq!((img.w, img.h), (64, 96));
+        assert_eq!(
+            img.pixels
+                .into_iter()
+                .flat_map(|p| [p.r, p.g, p.b])
+                .collect::<Vec<_>>(),
+            image::load_from_memory(&bytes)?
+                .rotate90()
+                .to_rgb8()
+                .into_raw()
+        );
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "tuqing"
-version = "1.0.3"
+version = "1.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "便捷图片压缩工具"
@@ -10,13 +10,16 @@ repository = "https://github.com/ly01112020/tuqing"
 anyhow = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 cssparser = "0.36"
+fast-ssim2 = "0.10.1"
 flate2 = { version = "1.1", features = ["zlib-rs"] }
 if-addrs = "0.16"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "webp"] }
 libwebp-sys = "0.14.5"
 imagequant = "4.4.1"
 jpeg-encoder = "0.7.1"
+oxipng = { version = "10.2.1", default-features = false }
 png = "0.17.16"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
 rfd = "0.16"
 roxmltree = "0.21"
 serde_json = "1"

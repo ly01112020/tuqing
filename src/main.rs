@@ -95,6 +95,7 @@ impl Queued {
 
 fn mode_label(mode: Mode) -> &'static str {
     match mode {
+        Mode::Visual => "视觉优先",
         Mode::Smart => "智能压缩",
         Mode::Lossless => "像素无损",
         Mode::Compact => "小体积",
@@ -239,7 +240,7 @@ fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value
         "请选择不超过 128 MiB 的图片文件"
     );
     let bytes = fs::read(path)?;
-    let result = codec::compress(&bytes, format, mode)?;
+    let result = codec::process(&bytes, format, mode, None)?;
     let saved = result.bytes.len() < bytes.len();
     let dest = if saved {
         save(input, &result.bytes)?

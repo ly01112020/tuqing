@@ -173,7 +173,7 @@ async fn compress(
     .map_err(|_| too_large())?;
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        codec::compress(&bytes, format, mode)
+        codec::process(&bytes, format, mode, None)
     })
     .await
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "图片处理失败".into()))?
