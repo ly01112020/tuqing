@@ -3620,6 +3620,8 @@ dependencies = [
  "fast-ssim2",
  "flate2",
  "heifer",
+ "heifer-av1-dec",
+ "heifer-isobmff",
  "if-addrs",
  "image",
  "image-webp",

@@ -2,7 +2,62 @@
 use super::{Format, Source, jpeg_webp::Raster};
 use anyhow::{Context, Result, ensure};
 use heifer::{EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, FileKind, Options};
+use heifer_av1_dec::{ObuType, SequenceHeader, obus};
+use heifer_isobmff::boxes::{ColorInfo, Property};
 use image::ColorType;
+
+fn sequence_range(data: &[u8]) -> Result<Option<bool>> {
+    for obu in obus(data) {
+        let obu = obu?;
+        if obu.obu_type == ObuType::SequenceHeader {
+            let color = SequenceHeader::parse(obu.payload)?.color;
+            return Ok(color.monochrome.then_some(color.full_range));
+        }
+    }
+    Ok(None)
+}
+
+// heifer 1.12.1 leaves standalone monochrome luma at its coded values. For
+// AVIF, use the container range first, then the AV1 sequence if colr is absent.
+fn limited_mono(file: &heifer::HeifFile<'_>) -> Result<bool> {
+    let id = file.primary_id;
+    let Some(config) = file.av1_config(id)?.filter(|c| c.monochrome) else {
+        return Ok(false);
+    };
+    for prop in file.item_properties(id)? {
+        if let Property::Color(ColorInfo::Nclx {
+            full_range,
+            transfer,
+            ..
+        }) = prop
+        {
+            // Keep transfer conversion and HDR tone mapping in the colour pipeline.
+            return Ok(!full_range && matches!(transfer, 2 | 13));
+        }
+    }
+    let full = match sequence_range(&config.config_obus)? {
+        Some(range) => Some(range),
+        None => sequence_range(&file.item_data(id)?)?,
+    };
+    Ok(full == Some(false))
+}
+
+fn expand_mono(mut image: heifer::Image) -> heifer::Image<u8> {
+    let unit = 1u32 << (image.bit_depth - 8);
+    let span = 219 * unit;
+    let max = (1u32 << image.bit_depth) - 1;
+    for pixel in image.data.as_chunks_mut::<4>().0 {
+        let y = u32::from(pixel[0]).saturating_sub(16 * unit).min(span);
+        pixel[..3].fill(((y * max + span / 2) / span) as u16);
+    }
+    heifer::Image::new(
+        image.width,
+        image.height,
+        8,
+        image.has_alpha,
+        image.to_rgba8(),
+    )
+}
 
 pub(super) fn decode(bytes: &[u8], format: Format, source: Source, exact: bool) -> Result<Raster> {
     let info =
@@ -35,7 +90,9 @@ pub(super) fn decode(bytes: &[u8], format: Format, source: Source, exact: bool) 
     };
     // The decoder applies container rotation, mirror and crop. Do not apply EXIF
     // orientation again. Keep tagged RGB samples, convert nclx-only data to sRGB.
-    let decoded = if icc.is_some() {
+    let decoded = if format == Format::Avif && limited_mono(&file)? {
+        heifer::decode_with_options(bytes, &options).map(expand_mono)
+    } else if icc.is_some() {
         heifer::decode_rgba8(bytes, &options)
     } else {
         heifer::decode_srgb_rgba8(bytes, &options)
@@ -121,6 +178,40 @@ mod tests {
     use crate::codec::{Mode, process};
 
     const FORMATS: [Format; 3] = [Format::Heic, Format::Heif, Format::Avif];
+
+    #[test]
+    fn avif_limited_monochrome_expands_black_and_white_but_not_alpha() -> Result<()> {
+        // A monochrome AV1 sequence header with no container colour override.
+        let mut header = [10, 10, 0x19, 0x6a, 0x65, 0x9e, 0x3f, 0xc3, 1, 13, 9, 0x20];
+        assert_eq!(sequence_range(&header)?, Some(false));
+        header[11] |= 0x80;
+        assert_eq!(sequence_range(&header)?, Some(true));
+        assert_eq!(sequence_range(&[])?, None);
+        for depth in [8, 10, 12] {
+            let values = [0u16, 16, 89, 162, 235, 255];
+            let samples = values
+                .into_iter()
+                .flat_map(|v| {
+                    let luma = v << (depth - 8);
+                    [luma, luma, luma, (1 << depth) - 1]
+                })
+                .collect();
+            let mut image = heifer::Image::new(6, 1, depth, true, samples);
+            image.data[3] = 1 << (depth - 1);
+            let rgba = expand_mono(image);
+            assert_eq!(rgba.data[3], 128);
+            for (p, expected) in rgba
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip([0, 0, 85, 170, 255, 255])
+            {
+                assert_eq!(p[..3], [expected; 3]);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn transparent_lossless_exports_and_previews_match_source() -> Result<()> {
