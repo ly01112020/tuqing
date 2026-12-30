@@ -163,8 +163,9 @@ small, #details, #status, #hint, footer, #notice { font-size: 12px; color: var(-
 #copyUrl { color: var(--blue); min-width: 84px }
 #serviceStatus { overflow-wrap: anywhere }
 #serviceStatus.failed { color: #9d4c15 }
-.web .icon, .web #queued .icon { display: none }
-.web #queued li { grid-template-columns: minmax(0, 1fr) auto auto }
+:is(.web,.separate-pickers) .icon, :is(.web,.separate-pickers) #queued .icon { display: none }
+:is(.web,.separate-pickers) #queued li { grid-template-columns: minmax(0, 1fr) auto auto }
+.separate-pickers #controls button { width: 94px }
 .web #controls button { width: 132px }
 .web #empty p { max-width: 28em }
 .web #list { overscroll-behavior: contain }
@@ -391,6 +392,7 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
     <option value="lossless">无损 · PNG / WebP / SVG</option>
   </select>
   <button id="pick"><span class="icon" aria-hidden="true">&#xE710;</span><span id="pickText">添加图片或文件夹</span></button>
+  <button id="pickFolders" hidden>添加文件夹</button>
   <input id="upload" type="file" accept=".png,.jpg,.jpeg,.webp,.svg" multiple hidden>
   <button class="primary" id="startCompress" disabled><span class="icon" aria-hidden="true">&#xE768;</span>开始压缩</button>
 </div>
@@ -770,6 +772,12 @@ function showService({url,error}){
   $('serviceStatus').textContent=error||(url?'已开启 · 局域网内可免登录访问':'仅在可信网络开启，同一局域网内可免登录访问');
 }
 function initDesktop(){
+  if(window.separateFolderPicker){
+    document.body.classList.add('separate-pickers');
+    $('pickText').textContent='添加图片';
+    $('pickFolders').hidden=false;
+    $('pickFolders').onclick=()=>post('pick-folders');
+  }
   $('serviceBar').hidden=false;
   $('serviceToggle').onchange=event=>{
     event.target.disabled=true;

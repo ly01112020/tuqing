@@ -1,5 +1,6 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod codec;
+#[cfg(windows)]
 mod picker;
 mod service;
 use codec::{Format, Mode};
@@ -17,15 +18,30 @@ use std::{
     thread,
 };
 use tao::{
-    dpi::{LogicalSize, PhysicalSize},
+    dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
+    window::WindowBuilder,
+};
+#[cfg(windows)]
+use tao::{
+    dpi::PhysicalSize,
     platform::windows::{IconExtWindows, WindowBuilderExtWindows},
-    window::{Icon, WindowBuilder},
+    window::Icon,
 };
 use wry::{DragDropEvent, WebContext, WebViewBuilder, http::Response};
 
 const UI: &str = include_str!("index.html");
+#[cfg(windows)]
+const PREVIEW_BASE: &str = "http://cover.localhost";
+#[cfg(not(windows))]
+const PREVIEW_BASE: &str = "cover://localhost";
+#[cfg(windows)]
+const FILE_MANAGER: &str = "explorer.exe";
+#[cfg(target_os = "macos")]
+const FILE_MANAGER: &str = "open";
+#[cfg(target_os = "linux")]
+const FILE_MANAGER: &str = "xdg-open";
 
 #[derive(Clone)]
 struct Input {
@@ -133,6 +149,7 @@ fn prepare(queue: Vec<Queued>, mode: Mode, recursive: bool) -> (Vec<Job>, Vec<Va
 }
 
 fn scan(root: &Path, recursive: bool) -> (Vec<Input>, Vec<Value>) {
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     let mut dirs = vec![root.to_owned()];
     let mut files = Vec::new();
@@ -154,7 +171,12 @@ fn scan(root: &Path, recursive: bool) -> (Vec<Input>, Vec<Value>) {
                 }
             };
             // Do not traverse junctions or symlinks.
+            #[cfg(windows)]
             if meta.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+            #[cfg(not(windows))]
+            if meta.is_symlink() {
                 continue;
             }
             if meta.is_dir() {
@@ -242,6 +264,8 @@ fn compress(input: &Input, mode: Mode, previews: Option<&Path>) -> Result<(Value
 
 enum Msg {
     Pick,
+    #[cfg(not(windows))]
+    PickFolders,
     Service(bool),
     Start,
     ClearQueue,
@@ -259,8 +283,9 @@ enum Msg {
 
 fn gui(start: Vec<PathBuf>) -> Result<()> {
     let events = EventLoopBuilder::<Msg>::with_user_event().build();
-    let window = WindowBuilder::new()
-        .with_title("图轻")
+    let window = WindowBuilder::new().with_title("图轻");
+    #[cfg(windows)]
+    let window = window
         .with_window_icon(Some(Icon::from_resource(
             101,
             Some(PhysicalSize::new(32, 32)),
@@ -268,7 +293,8 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
         .with_taskbar_icon(Some(Icon::from_resource(
             101,
             Some(PhysicalSize::new(64, 64)),
-        )?))
+        )?));
+    let window = window
         .with_inner_size(LogicalSize::new(1150., 790.))
         .with_min_inner_size(LogicalSize::new(790., 570.))
         .build(&events)?;
@@ -340,6 +366,8 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
             let msg = match req.body().as_str() {
                 "ready" => Msg::Add(start.clone()),
                 "pick" => Msg::Pick,
+                #[cfg(not(windows))]
+                "pick-folders" => Msg::PickFolders,
                 "service-on" => Msg::Service(true),
                 "service-off" => Msg::Service(false),
                 "start" => Msg::Start,
@@ -367,8 +395,17 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 }
             };
             let _ = proxy.send_event(msg);
-        })
-        .build(&window)?;
+        });
+    #[cfg(not(windows))]
+    let view = view.with_initialization_script("window.separateFolderPicker = true;");
+    #[cfg(target_os = "linux")]
+    let view = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        view.build_gtk(window.default_vbox().context("无法创建 GTK 容器")?)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let view = view.build(&window)?;
     let background = events.create_proxy();
     let mut originals: Vec<Input> = vec![];
     let mut queue = Vec::new();
@@ -436,6 +473,7 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                 recursive = v;
                 return;
             }
+            #[cfg(windows)]
             Event::UserEvent(Msg::Pick) => match picker::pick(&window) {
                 Ok(paths) if !paths.is_empty() => {
                     let _ = background.send_event(Msg::Add(paths));
@@ -450,6 +488,19 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                         .show();
                 }
             },
+            #[cfg(not(windows))]
+            Event::UserEvent(action @ (Msg::Pick | Msg::PickFolders)) => {
+                let dialog = rfd::FileDialog::new().set_parent(&window);
+                let paths = match action {
+                    Msg::PickFolders => dialog.pick_folders(),
+                    _ => dialog
+                        .add_filter("图片", &["png", "jpg", "jpeg", "webp", "svg"])
+                        .pick_files(),
+                };
+                if let Some(paths) = paths {
+                    let _ = background.send_event(Msg::Add(paths));
+                }
+            }
             Event::UserEvent(Msg::Add(paths)) => {
                 let skipped = stage_paths(&mut queue, paths);
                 show_queue(&queue, skipped);
@@ -509,7 +560,7 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
             }
             Event::UserEvent(Msg::Open(id)) => {
                 if let Some(path) = paths.read().unwrap().get(id).and_then(|p| p.parent()) {
-                    let _ = Command::new("explorer.exe").arg(path).spawn();
+                    let _ = Command::new(FILE_MANAGER).arg(path).spawn();
                 }
                 return;
             }
@@ -524,8 +575,8 @@ fn gui(start: Vec<PathBuf>) -> Result<()> {
                     let id = paths.len();
                     paths.extend([a.path.clone(), b]);
                     originals.push(a);
-                    row["original"] = json!(format!("http://cover.localhost/{id}"));
-                    row["result"] = json!(format!("http://cover.localhost/{}", id + 1));
+                    row["original"] = json!(format!("{PREVIEW_BASE}/{id}"));
+                    row["result"] = json!(format!("{PREVIEW_BASE}/{}", id + 1));
                     row["id"] = json!(id + 1);
                 }
                 send(json!({"item":row,"pending":pending}));
@@ -575,9 +626,13 @@ fn main() -> Result<()> {
         }
         ensure!(!failed, "部分文件未生成");
     } else if let Err(e) = gui(args.map(PathBuf::from).collect()) {
+        #[cfg(windows)]
+        let description = format!("{e}\n请检查 Microsoft Edge WebView2 运行时。");
+        #[cfg(not(windows))]
+        let description = e.to_string();
         rfd::MessageDialog::new()
             .set_title("无法打开图轻")
-            .set_description(format!("{e}\n请检查 Microsoft Edge WebView2 运行时。"))
+            .set_description(description)
             .show();
         return Err(e);
     }
@@ -599,7 +654,7 @@ mod tests {
             "封面.WebP",
             "child/图标.SvG",
             "child/已压缩/cache.png",
-            "已压缩/a.PNG",
+            "已压缩/a.png",
             "ignore.txt",
         ] {
             let path = root.join(name);
@@ -622,7 +677,7 @@ mod tests {
             let input = files.iter().find(|f| f.path == root.join(src)).unwrap();
             assert_eq!(save(input, b"image")?, root.join(dest));
         }
-        assert_eq!(fs::read(root.join("已压缩/a.PNG"))?, b"keep");
+        assert_eq!(fs::read(root.join("已压缩/a.png"))?, b"keep");
         assert_eq!(scan(root, true).0.len(), 6);
         Ok(())
     }

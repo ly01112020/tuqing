@@ -1,6 +1,6 @@
 # 图轻 Tuqing
 
-**便捷图片压缩工具** · Windows x64
+**便捷图片压缩工具** · Windows / Linux / macOS
 
 图轻在本地批量压缩 PNG、JPEG（.jpg / .jpeg）、WebP 和 SVG。位图保留原格式和分辨率，SVG 保留矢量图形。压缩完成后可以用滑块对比原图和结果。
 
@@ -8,7 +8,9 @@
 
 从 [GitHub Releases](https://github.com/ly01112020/tuqing/releases) 下载 Windows x64 版，解压后双击 `tuqing.exe`。运行需要 [Microsoft Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
-1. 点击「添加图片或文件夹」，在 Windows 系统窗口中选中图片或文件夹，点击「添加所选」。按住 Ctrl 可混选，也可以直接拖入图轻。
+Linux 和 macOS 可按下方说明从源码打包。Linux 解压后运行目录里的 `./tuqing`，macOS 解压后打开 `Tuqing.app`。这两个平台分别使用「添加图片」和「添加文件夹」按钮。
+
+1. 拖入图片或文件夹，也可以使用顶部按钮。Windows 下点击「添加图片或文件夹」，按住 Ctrl 可混选，点击「添加所选」确认。
 2. 确认待压缩队列和压缩模式，点击「开始压缩」。默认包含子目录。
 3. 结果写入「已压缩」文件夹，保留目录层级。同名文件自动编号。
 4. 点击「开始对比」，拖动滑块查看压缩差异。支持按住空格查看原图、放大到 100% 或 200%，以及切换预览底色。
@@ -41,9 +43,30 @@
 - 遇到复杂样式或动态引用时保守处理。带脚本、事件处理器或自定义 XML 实体的文件会跳过。
 - 若宿主网页的 CSS 或脚本依赖 SVG 内部的标识，请先检查压缩结果。图轻只能识别文件内部的引用。
 
-## 从源码构建
+## 一键打包
 
-需要 Rust MSVC 工具链、Visual C++ 构建工具和 Windows SDK。
+安装稳定版 Rust 和下表中的系统依赖，在目标系统的项目根目录运行对应脚本。Windows 和 macOS 也可以双击脚本。每次只构建当前平台的 Release 包，使用 `Cargo.lock` 锁定依赖，版本号取自 `Cargo.toml`。
+
+| 系统 | 命令 | 构建环境 | 输出文件 |
+| --- | --- | --- | --- |
+| Windows x64 | `.\package-windows.cmd` | rustup、MSVC、Windows SDK、系统自带的 tar.exe | `tuqing-v<版本>-windows-x64.zip` |
+| Linux GNU | `sh package-linux.sh` | C 编译器、pkg-config、GTK 3、WebKitGTK 4.1 开发包、tar 和 gzip | `tuqing-v<版本>-linux-<架构>.tar.gz` |
+| macOS | `sh package-macos.command` | Xcode Command Line Tools | `tuqing-v<版本>-macos-<架构>.zip` |
+
+输出目录默认为 `dist/`，可用环境变量 `TUQING_DIST_DIR` 指定其他目录。成功后会替换同名包。Linux 和 macOS 按 Rust 主机架构生成 `x64` 或 `arm64` 包。每个包都包含 README 和许可文件。
+
+- Windows 首次使用时运行 `rustup toolchain install stable-x86_64-pc-windows-msvc`，并在 Visual Studio 生成工具中安装「使用 C++ 的桌面开发」。
+- Linux 包动态依赖系统的 GTK 3 和 WebKitGTK 4.1。建议在计划支持的最旧发行版上打包。文件选择和系统提示使用桌面门户及 Zenity，打开输出目录使用 `xdg-open`。以 Ubuntu 24.04 为例，可运行以下命令安装依赖。
+
+  ```sh
+  sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev libwayland-dev xdg-desktop-portal zenity xdg-utils
+  ```
+
+- macOS 包含本地临时签名的 `Tuqing.app`，未使用 Developer ID 签名或公证。分发给其他电脑时，系统可能限制打开。
+
+## 手动构建与命令行
+
+以 Windows 为例，运行测试并单独构建可执行文件。
 
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-msvc

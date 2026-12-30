@@ -1,6 +1,9 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    if env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-changed=assets/yangmei.ico");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let dir = PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap()).join("Windows Kits/10/bin");
