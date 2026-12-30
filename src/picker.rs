@@ -31,7 +31,7 @@ pub fn pick(window: &Window) -> Result<Vec<PathBuf>> {
         )?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("图片文件"),
-            pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp;*.svg"),
+            pszSpec: w!("*.png;*.jpg;*.jpeg;*.jfif;*.webp;*.heic;*.heif;*.avif;*.svg"),
         }])?;
 
         // The shell's Open command navigates into folders. Its native extra button

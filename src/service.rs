@@ -8,16 +8,21 @@ use std::{
 use anyhow::{Context, Result};
 use axum::{
     Router,
-    body::to_bytes,
+    body::{Bytes, to_bytes},
     extract::{ConnectInfo, Path, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use tokio::{runtime::Runtime, sync::Semaphore, time::timeout};
+use tokio::{
+    runtime::Runtime,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
 
-use crate::codec::{self, Format, MAX_INPUT_BYTES, Mode};
+use crate::codec::{Format, Mode, Source};
+const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
 const PORT: u16 = 8787;
 
@@ -59,6 +64,7 @@ impl Service {
         let app = Router::new()
             .route("/", get(|| async { Html(crate::UI) }))
             .route("/compress/{mode}/{extension}", post(compress))
+            .route("/preview/{extension}", post(preview))
             .with_state(Arc::new(Semaphore::new(1)))
             .layer(middleware::from_fn_with_state(address, local_only));
         runtime.spawn(async move {
@@ -112,34 +118,12 @@ async fn local_only(
     response
 }
 
-async fn compress(
-    State(capacity): State<Arc<Semaphore>>,
-    Path((mode, extension)): Path<(String, String)>,
+type HttpError = (StatusCode, String);
+
+async fn upload(
+    capacity: Arc<Semaphore>,
     request: Request,
-) -> Result<Response, (StatusCode, String)> {
-    let mode = match mode.as_str() {
-        "visual" => Mode::Visual,
-        "auto" => Mode::Smart,
-        "compact" => Mode::Compact,
-        "lossless" => Mode::Lossless,
-        _ => return Err((StatusCode::BAD_REQUEST, "未知压缩模式".into())),
-    };
-    let target = match request.uri().query() {
-        None => None,
-        Some(query) => Some(
-            query
-                .strip_prefix("to=")
-                .and_then(Format::from_extension)
-                .filter(|f| *f != Format::Svg)
-                .ok_or_else(|| (StatusCode::BAD_REQUEST, "不支持的输出格式".to_owned()))?,
-        ),
-    };
-    let format = Format::from_extension(&extension).ok_or_else(|| {
-        (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "请选择 PNG、JPEG、WebP 或 SVG 图片".into(),
-        )
-    })?;
+) -> Result<(Bytes, OwnedSemaphorePermit), HttpError> {
     if !request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -182,9 +166,60 @@ async fn compress(
     .await
     .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "上传超时，请重试".into()))?
     .map_err(|_| too_large())?;
+    Ok((bytes, permit))
+}
+
+async fn preview(
+    State(capacity): State<Arc<Semaphore>>,
+    Path(extension): Path<String>,
+    request: Request,
+) -> Result<Response, HttpError> {
+    let format = Format::from_extension(&extension)
+        .filter(|f| f.is_heif())
+        .ok_or_else(|| {
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "不支持的预览格式".into(),
+            )
+        })?;
+    let (bytes, permit) = upload(capacity, request).await?;
+    let png = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::codec::preview_png(&bytes, format, Source::Upload)
+    })
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "预览失败".to_owned()))?
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
+}
+
+async fn compress(
+    State(capacity): State<Arc<Semaphore>>,
+    Path((mode, extension)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, (StatusCode, String)> {
+    let mode =
+        Mode::parse(&mode).ok_or_else(|| (StatusCode::BAD_REQUEST, "未知压缩模式".to_owned()))?;
+    let target = match request.uri().query() {
+        None => None,
+        Some(query) => Some(
+            query
+                .strip_prefix("to=")
+                .and_then(Format::from_extension)
+                .filter(|f| *f != Format::Svg)
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "不支持的输出格式".to_owned()))?,
+        ),
+    };
+    let format = Format::from_extension(&extension).ok_or_else(|| {
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "请选择 PNG、JPEG、WebP、HEIC、HEIF、AVIF 或 SVG 图片".into(),
+        )
+    })?;
+    let (bytes, permit) = upload(capacity, request).await?;
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        codec::process(&bytes, format, mode, target)
+        Source::Upload.process(&bytes, format, mode, target)
     })
     .await
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "图片处理失败".into()))?
@@ -245,6 +280,44 @@ mod tests {
     }
 
     #[test]
+    fn heif_download_and_preview_have_separate_content_types() -> Result<()> {
+        let server = Service::bind(Ipv4Addr::LOCALHOST, 0)?;
+        let input = include_bytes!("../assets/yangmei-96.png");
+        let header = |len: usize| {
+            format!("Content-Type: application/octet-stream\r\nContent-Length: {len}\r\n")
+        };
+        for ext in ["heic", "heif", "avif"] {
+            let (headers, result) = request(
+                &server,
+                &format!("POST /compress/balanced/png?to={ext}"),
+                &header(input.len()),
+                input,
+            );
+            assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+            assert!(headers.contains(&format!("content-type: image/{ext}")));
+            assert!(headers.contains(&format!("x-output-extension: {ext}")));
+            assert_eq!(&result[4..8], b"ftyp");
+            let (headers, preview) = request(
+                &server,
+                &format!("POST /preview/{ext}"),
+                &header(result.len()),
+                &result,
+            );
+            assert!(headers.contains("content-type: image/png"));
+            assert!(preview.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let (headers, output) = request(
+                &server,
+                &format!("POST /compress/lossless/{ext}?to=webp"),
+                &header(result.len()),
+                &result,
+            );
+            assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+            assert_eq!(image::guess_format(&output)?, image::ImageFormat::WebP);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn converts_web_download_with_matching_mime() -> Result<()> {
         let server = Service::bind(Ipv4Addr::LOCALHOST, 0)?;
         let input = include_bytes!("../assets/yangmei-96.png");
@@ -252,7 +325,7 @@ mod tests {
             "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
             input.len()
         );
-        let (headers, bytes) = request(&server, "POST /compress/visual/png?to=webp", &h, input);
+        let (headers, bytes) = request(&server, "POST /compress/balanced/png?to=webp", &h, input);
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         assert!(
             headers.contains("content-type: image/webp")
@@ -300,7 +373,7 @@ mod tests {
             "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
             input.len()
         );
-        for mode in ["auto", "compact", "lossless"] {
+        for mode in ["high", "balanced", "extreme", "auto", "compact", "lossless"] {
             let (headers, result) = request(
                 &server,
                 &format!("POST /compress/{mode}/svg"),

@@ -358,7 +358,7 @@ fn clean_attributes(doc: &Document<'_>, refs: &References, edits: &mut Vec<Edit>
     }
 }
 
-pub(super) fn rasterize(bytes: &[u8]) -> Result<super::jpeg_webp::Raster> {
+pub(super) fn rasterize(bytes: &[u8], source: super::Source) -> Result<super::jpeg_webp::Raster> {
     use resvg::{tiny_skia, usvg};
     use std::sync::OnceLock;
     let doc = parse(std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}'))?;
@@ -395,7 +395,7 @@ pub(super) fn rasterize(bytes: &[u8]) -> Result<super::jpeg_webp::Raster> {
     let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)?;
     let size = tree.size().to_int_size();
     let (width, height) = (size.width(), size.height());
-    super::check_dimensions(width, height)?;
+    source.check_dimensions(width, height)?;
     let mut pixels = tiny_skia::Pixmap::new(width, height).context("无法创建 SVG 画布")?;
     resvg::render(
         &tree,

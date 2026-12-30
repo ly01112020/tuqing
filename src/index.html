@@ -383,8 +383,9 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
 }
 #settings label { display:flex; gap:10px; align-items:center; font-weight:600; white-space:nowrap; font-size:13px; color:#495d7c }
 #settings select { min-inline-size:136px; height:36px; font-size:13px; padding-inline:12px; background:#f8faff }
-#advice { font-size:12px; margin-left:auto; color:#546a8c }
-#advice.warning { color:#985216 }
+.advice-box { font-size:12px; margin-left:auto; line-height:1.6; color:#546a8c }
+#advice { display:block; font-size:13px; color:#304769; font-weight:600 }
+#formatHint.warning { color:#985216 }
 .viewing #settings { display:none }
 .viewing .title { justify-content:space-between }
 .viewing .tools { margin-left:0 }
@@ -412,12 +413,12 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
 #empty { background:radial-gradient(ellipse at center,#f0f5ff,#fafcff);border:1.5px dashed #b5c9f5 }
 #empty h2 { font-size:20px }
 #empty p { font-size:13px; color:#647897 }
-#empty .formats { margin-top:20px; display:flex; gap:8px; justify-content:center }
+#empty .formats { margin-top:20px; display:flex; flex-wrap:wrap; gap:8px; justify-content:center }
 .formats span { background:white; border:1px solid #dce6f8; border-radius:6px; padding:3px 9px; color:#617698; font-size:11px; font-weight:600 }
 #panel:has(#queue:not([hidden])) .formats { display:none }
 @media(max-width:980px) {
   #settings { gap:8px 16px }
-  #advice { margin-left:0 }
+  .advice-box { margin-left:0 }
   #settings select { min-inline-size:116px }
   .tools { gap:4px }
 }
@@ -442,11 +443,11 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
   <label><input id="recursive" type="checkbox" checked>包含子目录</label>
   <button id="pick"><span class="icon" aria-hidden="true">+</span><span id="pickText">添加图片或文件夹</span></button>
   <button id="pickFolders" hidden>添加文件夹</button>
-  <input id="upload" type="file" accept=".png,.jpg,.jpeg,.webp,.svg" multiple hidden>
+  <input id="upload" type="file" accept=".png,.jpg,.jpeg,.jfif,.webp,.heic,.heif,.avif,.svg" multiple hidden>
   <button class="primary" id="startCompress" disabled>开始压缩</button>
 </div>
 <div class="end flex" id="total" hidden>
-<select id="pair" aria-label="对比方式"><option value="auto">原图 ↔ Rust 智能</option><option value="compact">原图 ↔ Rust 小体积</option><option value="tiny">原图 ↔ TinyPNG</option><option value="compare">TinyPNG ↔ Rust 智能</option><option value="small">TinyPNG ↔ Rust 小体积</option></select></div>
+<select id="pair" aria-label="对比方式"><option value="auto">原图 ↔ Rust 均衡</option><option value="compact">原图 ↔ Rust 极致</option><option value="tiny">原图 ↔ TinyPNG</option><option value="compare">TinyPNG ↔ Rust 均衡</option><option value="small">TinyPNG ↔ Rust 极致</option></select></div>
 </header>
 <section class="panel" id="panel">
 <div id="settings">
@@ -455,14 +456,17 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
     <option value="png">PNG</option>
     <option value="jpg">JPEG</option>
     <option value="webp">WebP</option>
+    <option value="avif">AVIF</option>
+    <option value="heic">HEIC</option>
+    <option value="heif">HEIF</option>
   </select></label>
   <label>压缩模式<select id="mode">
-    <option value="visual">视觉优先</option>
-    <option value="auto">智能压缩</option>
-    <option value="compact">小体积</option>
+    <option value="high">高清压缩</option>
+    <option value="balanced" selected>均衡压缩</option>
+    <option value="extreme">极致压缩</option>
     <option value="lossless">像素无损</option>
   </select></label>
-  <span id="advice" role="status"></span>
+  <div class="advice-box"><span id="advice" role="status"></span><span id="formatHint"></span></div>
 </div>
 <section id="queue" aria-labelledby="queueTitle" hidden>
   <div class="flex"><h2 id="queueTitle">待压缩</h2><button id="clearQueue">清空</button></div>
@@ -487,7 +491,7 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
 <svg width="90" height="75" viewBox="0 0 90 75" fill="none"><rect x="6" y="14" width="64" height="52" rx="9" fill="#d4e4ff" transform="rotate(-10 38 40)"/><rect x="21" y="11" width="63" height="51" rx="9" fill="white" stroke="#3268ee" stroke-width="3"/><path d="m23 49 16-15 10 8 15-17 18 20v9q0 6-7 6H29q-6 0-6-6z" fill="#739fff"/><circle cx="38" cy="24" r="5" fill="#3268ee"/></svg>
 <h2 id="emptyTitle">拖入图片或文件夹</h2>
 <p id="emptyHint">点击选择或直接拖入，结果另存到「已压缩」文件夹</p>
-<div class="formats"><span>PNG</span><span>JPEG</span><span>WebP</span><span>SVG</span></div>
+<div class="formats"><span>PNG</span><span>JPEG</span><span>WebP</span><span>AVIF</span><span>HEIC</span><span>HEIF</span><span>SVG</span></div>
 </div></div>
 <div id="viewer" hidden>
 <div class="title"><div class="flex"><button id="prev" title="上一张">‹</button><small id="counter"></small><button id="next" title="下一张">›</button><span id="details"></span></div>
@@ -508,7 +512,7 @@ footer { justify-content: space-between; flex-wrap: wrap; padding: 4px }
     <button id="copyUrl">复制地址</button>
   </div>
   <span id="serviceStatus" role="status">仅在可信网络开启，同一局域网内可免登录访问</span>
-  <small class="end">v1.1.0</small>
+  <small class="end">v1.3.0</small>
 </div>
 <p id="webNote" hidden>图片由局域网内的主机处理。结果仅在本页保留，请在刷新或关闭前下载。</p>
 </main>
@@ -555,7 +559,7 @@ function values(r){
   const tiny=kind==='tiny'&&!!r.tiny, leftTiny=!!r.tiny&&['compare','small'].includes(kind);
   return {a:leftTiny?r.tiny:r.original,b:tiny?r.tiny:compact?r.compact:r.result,
     before:leftTiny?r.tinySize:r.before,after:tiny?r.tinySize:compact?r.compactSize:r.after,
-    left:leftTiny?'TinyPNG':'原图',right:samples?(tiny?'TinyPNG':compact?'Rust 小体积':'Rust 智能'):(r.saved===false?'试压后':'压缩后')};
+    left:leftTiny?'TinyPNG':'原图',right:samples?(tiny?'TinyPNG':compact?'Rust 极致':'Rust 均衡'):'压缩后'};
 }
 function renderCard(r){
   const c=r.card;c.replaceChildren();c.className='card';
@@ -567,11 +571,11 @@ function renderCard(r){
     c.classList.add('error');meta.textContent='未处理';
     const reason=document.createElement('div');reason.textContent=r.error;c.append(reason);return;
   }
-  const v=values(r),skip=r.saved===false,converted=r.output&&r.output!==r.format,kept=skip&&r.mode==='视觉优先';
-  c.classList.toggle('skip',skip || (web && !converted && r.before<=r.after));
-  const img=new Image();img.loading='lazy';img.src=r.original;img.alt='';img.title='查看对比';img.onclick=()=>select(r);file.prepend(img);
+  const v=values(r),kept=r.saved===false,converted=r.output&&r.output!==r.format;
+  c.classList.toggle('skip',kept);
+  const img=new Image();img.loading='lazy';img.src=r.original;img.alt='';if(!kept){img.title='查看对比';img.onclick=()=>select(r)}file.prepend(img);
   const vector=r.format==='SVG';
-  meta.textContent=converted?r.format+' → '+r.output+' · '+r.mode:vector?'矢量优化 · SVG':samples?'PNG'+(!r.tiny?' · 无 TinyPNG 样本':''):(r.mode||'智能压缩')+' · '+r.format;
+  meta.textContent=converted?r.format+' → '+r.output+' · '+r.mode:vector?'矢量优化 · SVG':samples?'PNG'+(!r.tiny?' · 无 TinyPNG 样本':''):(r.mode||'均衡压缩')+' · '+r.format;
   if(r.score!=null){
     const score=document.createElement('small');score.className='score';
     score.textContent='质量评分 '+r.score.toFixed(1);
@@ -583,22 +587,22 @@ function renderCard(r){
   const equal=r.before===v.after;
   gain.firstChild.textContent=equal?'大小不变':(r.before>v.after?'↓ ':'↑ ')+saved(r.before,v.after).replace('-','');
   gain.classList.toggle('larger',converted&&v.after>r.before);
-  gain.lastChild.textContent=kept?'已保留原图':converted&&v.after>=r.before?'已转换':skip?'未保存 · 仅预览':web&&r.before<=r.after?'体积未减小':(v.left==='TinyPNG'?'相对原图':'节省 '+format(r.before-v.after));
+  gain.lastChild.textContent=kept?'已保留原图':converted&&v.after>=r.before?'已转换':(v.left==='TinyPNG'?'相对原图':'节省 '+format(r.before-v.after));
   const actions=document.createElement('div');actions.className='act';
-  if(!samples && !(skip && vector)){
+  if(!samples && (web || !kept || (!vector && r.mode!=='极致压缩'))){
     const link=document.createElement('button');link.className='link';
     if(web){
-      link.textContent=converted||r.after<r.before?'下载':kept?'下载原图':'下载试压图';
+      link.textContent=kept?'下载原图':'下载';
       link.onclick=()=>{
         const download=document.createElement('a');
-        download.href=r.result;
-        download.download=converted?r.name.replace(/\.[^.]+$/,'.'+r.extension):kept?r.name:r.name.replace(/(\.[^.]+)$/,r.after<r.before?'-已压缩$1':'-试压$1');
+        download.href=r.download||r.result;
+        download.download=converted?r.name.replace(/\.[^.]+$/,'.'+r.extension):kept?r.name:r.name.replace(/(\.[^.]+)$/,'-已压缩$1');
         download.click();
       };
-    }else if(skip){
-      const smart=r.mode!=='智能压缩';
-      link.textContent=smart?'加入智能重试':'加入小体积重试';
-      link.onclick=()=>post((smart?'smart:':'compact:')+r.id);
+    }else if(kept){
+      const extreme=r.mode==='均衡压缩';
+      link.textContent=extreme?'加入极致重试':'加入均衡重试';
+      link.onclick=()=>post((extreme?'extreme:':'balanced:')+r.id);
     }else{
       link.textContent='打开目录';link.title=r.dest;link.onclick=()=>post('open:'+r.id);
     }
@@ -629,12 +633,12 @@ function compare(){
     $('notice').textContent='无法加载对比图片，请检查原图和压缩图是否已移动。';
   });
   $('sa').textContent=format(v.before);$('sb').textContent=format(v.after);
-  $('details').textContent=r.saved===false?'本次未减小，试压图仅供预览':samples?'':r.method+(r.score!=null?' · 评分 '+r.score.toFixed(1):'');
-  $('notice').textContent=samples?'原图 '+format(r.before)+'   ·   Rust 智能 '+format(r.after)+'   ·   Rust 小体积 '+format(r.compactSize)+'   ·   '+(r.tiny?'TinyPNG '+format(r.tinySize):'未提供对应的 TinyPNG 样本'):r.saved===false&&r.format!=='SVG'?'可将原图加入待压缩队列，换一种模式重试。':'';
+  $('details').textContent=samples?'':r.method+(r.score!=null?' · 评分 '+r.score.toFixed(1):'');
+  $('notice').textContent=samples?'原图 '+format(r.before)+'   ·   Rust 均衡 '+format(r.after)+'   ·   Rust 极致 '+format(r.compactSize)+'   ·   '+(r.tiny?'TinyPNG '+format(r.tinySize):'未提供对应的 TinyPNG 样本'):'';
   layout();
 }
 $('pair').onchange=()=>{rows.forEach(renderCard);compare()};
-function canCompare(r){return !r.error&&!(r.saved===false&&r.mode==='视觉优先')}
+function canCompare(r){return !r.error&&r.saved!==false}
 function select(r){
   if(!r||!canCompare(r))return;
   const prev=row; row=r;
@@ -682,6 +686,7 @@ function clearHistory(){
     for(const result of rows)if(!result.error){
       URL.revokeObjectURL(result.original);
       URL.revokeObjectURL(result.result);
+      if(result.download)URL.revokeObjectURL(result.download);
     }
   }
   rows.length=0;list.replaceChildren();
@@ -799,7 +804,7 @@ document.querySelectorAll('.bg').forEach(b=>b.onclick=()=>{document.querySelecto
 new ResizeObserver(layout).observe($('space'));
 
 const uploads=[];
-const formats={png:'PNG',jpg:'JPEG',jpeg:'JPEG',webp:'WebP',svg:'SVG'};
+const formats={png:'PNG',jpg:'JPEG',jpeg:'JPEG',jfif:'JPEG',webp:'WebP',avif:'AVIF',heic:'HEIC',heif:'HEIF',svg:'SVG'};
 function showUploads(skipped=0){
   renderQueue(uploads.map(({file,kind})=>({name:file.name,path:format(file.size),kind})),skipped);
 }
@@ -813,6 +818,25 @@ function addUploads(files){
   }
   showUploads(skipped);
 }
+async function previewUrl(blob,ext){
+  const url=URL.createObjectURL(blob);
+  if(!['heic','heif','avif'].includes(ext))return url;
+  // Avoid a second upload when this browser can display the encoded file itself.
+  const img=new Image();img.src=url;
+  try{await img.decode();return url}catch{}
+  try{
+    const response=await fetch('/preview/'+ext,{
+      method:'POST',headers:{'Content-Type':'application/octet-stream'},body:blob
+    });
+    if(response.ok){
+      const png=URL.createObjectURL(await response.blob());
+      URL.revokeObjectURL(url);
+      return png;
+    }
+  }catch{}
+  // A failed preview must never discard a successful conversion.
+  return url;
+}
 async function uploadImage({file,ext,kind},mode,label,target){
   if(file.size>128*1024*1024)throw Error('单张图片不能超过 128 MiB');
   const query=target==='original'?'':'?to='+target;
@@ -823,13 +847,15 @@ async function uploadImage({file,ext,kind},mode,label,target){
   const result=await response.blob();
   const extension=response.headers.get('x-output-extension'), output=formats[extension]||kind;
   const score=response.headers.get('x-image-score');
-  const kept=mode==='visual'&&kind===output&&result.size>=file.size;
+  const kept=kind===output&&result.size>=file.size;
+  const original=await previewUrl(kind==='SVG'?file.slice(0,file.size,'image/svg+xml'):file,ext);
+  const preview=kept?original:await previewUrl(result,extension);
   return {
     name:file.name,format:kind,output,extension,score:score==null?null:Number(score),saved:!kept,
     mode:label,method:output==='SVG'?'SVG 矢量优化':output+' · '+label,
     w:Number(response.headers.get('x-image-width')),h:Number(response.headers.get('x-image-height')),
     before:file.size,after:kept?file.size:result.size,
-    original:URL.createObjectURL(kind==='SVG'?file.slice(0,file.size,'image/svg+xml'):file),result:URL.createObjectURL(kept?file:result)
+    original,result:preview,download:URL.createObjectURL(kept?file:result)
   };
 }
 async function startUploads(){
@@ -905,17 +931,26 @@ function initDesktop(){
 function updateSettings(){
   const target=$('target').value,mode=$('mode'),jpeg=target==='jpg';
   mode.querySelector('[value=lossless]').disabled=jpeg;
-  if(jpeg&&mode.value==='lossless')mode.value='visual';
+  if(jpeg&&mode.value==='lossless')mode.value='balanced';
   $('startCompress').textContent=target==='original'?'开始压缩':'开始转换';
-  $('advice').classList.toggle('warning',jpeg);
   const tips={
-    visual:'逐块检查画质，未找到更小的合格结果时保留原图',
-    auto:'兼顾速度和体积，适合批量处理',
-    compact:'优先减小体积，细节可能有变化',
-    lossless:'PNG、WebP 校验像素，SVG 清理冗余，跳过 JPEG'
+    high:'优先保留文字和细节，适合海报与大图',
+    balanced:'兼顾清晰度和体积，推荐用于网站封面',
+    extreme:'优先节省流量，适合缩略图，细节可能变化',
+    lossless:'逐像素校验，适合图标和透明素材'
   };
-  $('advice').textContent=jpeg?'透明区域将铺白底，JPEG 为有损格式':
-    target==='original'?tips[mode.value]:'跨格式转换另存新文件，体积可能增加';
+  const hints={
+    original:mode.value==='lossless'?'跳过 JPEG，SVG 仅清理冗余':'同格式只保存更小的结果',
+    webp:'保留透明背景，跨格式另存',
+    avif:'AV1 静态图，适合支持 AVIF 的网站',
+    heic:'HEVC 静态图，适合手机相册',
+    heif:'HEVC 静态图，使用 .heif 后缀',
+    png:'保留透明背景，转换后可能变大',
+    jpg:'JPEG 有损，透明区域将铺白底'
+  };
+  $('advice').textContent=tips[mode.value];
+  $('formatHint').classList.toggle('warning',jpeg);
+  $('formatHint').textContent='保持原尺寸 · '+hints[target];
   if(!web){
     post(mode.value);
     post('to:'+target);
@@ -927,6 +962,7 @@ if(samples){
   samples.forEach(item=>receive({item}));
   select(rows[0]);
 }else{
+  $('mode').value='balanced';
   if(web)initWeb();else initDesktop();
   $('mode').onchange=$('target').onchange=updateSettings;
   updateSettings();

@@ -1,9 +1,14 @@
-//! Offline comparison using the same source files for both modes.
+//! Offline comparison using the same source files for all three quality targets.
 use super::*;
 use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2};
 use std::{fs, time::Instant};
 
 fn rgba(bytes: &[u8], format: Format) -> Result<image::RgbaImage> {
+    if format.is_heif() {
+        let image = heif::decode(bytes, format, Source::Local, false)?;
+        return image::RgbaImage::from_raw(image.width, image.height, image.pixels)
+            .ok_or_else(|| anyhow::anyhow!("图片数据不完整"));
+    }
     if format != Format::Png {
         return Ok(image::load_from_memory(bytes)?.into_rgba8());
     }
@@ -15,7 +20,7 @@ fn rgba(bytes: &[u8], format: Format) -> Result<image::RgbaImage> {
 }
 
 #[test]
-#[ignore = "set TUQING_BENCH_DIR to a directory of PNG, JPEG and WebP files"]
+#[ignore = "set TUQING_BENCH_DIR to a directory of raster images"]
 fn compare_modes() -> Result<()> {
     let path = std::env::var_os("TUQING_BENCH_DIR").expect("TUQING_BENCH_DIR");
     println!("file\tmode\tbytes\toutput\tms\tworst_tile\tmethod");
@@ -29,7 +34,12 @@ fn compare_modes() -> Result<()> {
         };
         let bytes = fs::read(&file)?;
         let src = rgba(&bytes, fmt)?;
-        for (label, mode) in [("smart", Mode::Smart), ("visual", Mode::Visual)] {
+        let mut previous = bytes.len();
+        for (label, mode) in [
+            ("high", Mode::High),
+            ("balanced", Mode::Balanced),
+            ("extreme", Mode::Extreme),
+        ] {
             let start = Instant::now();
             let out = process(&bytes, fmt, mode, None)?;
             let elapsed = start.elapsed().as_millis();
@@ -70,10 +80,10 @@ fn compare_modes() -> Result<()> {
                 output.len(),
                 out.method
             );
-            if mode == Mode::Visual {
-                assert!(min >= 90.);
-                assert!(src.pixels().zip(dst.pixels()).all(|(a, b)| a[3] == b[3]));
-            }
+            assert!(min >= mode.min_score());
+            assert!(src.pixels().zip(dst.pixels()).all(|(a, b)| a[3] == b[3]));
+            assert!(out.bytes.len() <= previous, "{} {label}", file.display());
+            previous = out.bytes.len();
         }
     }
     Ok(())

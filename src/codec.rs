@@ -6,17 +6,43 @@ use std::{collections::HashMap, path::Path};
 
 #[cfg(test)]
 mod benchmark;
+mod heif;
 mod jpeg_webp;
 mod svg;
 mod visual;
 
-pub const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
+#[derive(Clone, Copy)]
+pub enum Source {
+    Local,
+    Upload,
+}
+
+impl Source {
+    const UPLOAD_PIXELS: u64 = 32_000_000;
+    fn check_dimensions(self, width: u32, height: u32) -> Result<()> {
+        let pixels = u64::from(width) * u64::from(height);
+        ensure!(
+            pixels > 0 && pixels <= isize::MAX as u64 / 4,
+            "图片尺寸超出可用地址范围"
+        );
+        if matches!(self, Self::Upload) {
+            ensure!(
+                pixels <= Self::UPLOAD_PIXELS,
+                "局域网上传超过 3200 万像素，请在桌面端直接打开原图"
+            );
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Format {
     Png,
     Jpeg,
     Webp,
+    Heic,
+    Heif,
+    Avif,
     Svg,
 }
 
@@ -28,10 +54,19 @@ impl Format {
     pub fn from_extension(ext: &str) -> Option<Self> {
         if ext.eq_ignore_ascii_case("png") {
             Some(Self::Png)
-        } else if ["jpg", "jpeg"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        } else if ["jpg", "jpeg", "jfif"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+        {
             Some(Self::Jpeg)
         } else if ext.eq_ignore_ascii_case("webp") {
             Some(Self::Webp)
+        } else if ext.eq_ignore_ascii_case("heic") {
+            Some(Self::Heic)
+        } else if ext.eq_ignore_ascii_case("heif") {
+            Some(Self::Heif)
+        } else if ext.eq_ignore_ascii_case("avif") {
+            Some(Self::Avif)
         } else if ext.eq_ignore_ascii_case("svg") {
             Some(Self::Svg)
         } else {
@@ -39,11 +74,18 @@ impl Format {
         }
     }
 
+    pub fn is_heif(self) -> bool {
+        matches!(self, Self::Heic | Self::Heif | Self::Avif)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Png => "PNG",
             Self::Jpeg => "JPEG",
             Self::Webp => "WebP",
+            Self::Heic => "HEIC",
+            Self::Heif => "HEIF",
+            Self::Avif => "AVIF",
             Self::Svg => "SVG",
         }
     }
@@ -53,6 +95,9 @@ impl Format {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Webp => "image/webp",
+            Self::Heic => "image/heic",
+            Self::Heif => "image/heif",
+            Self::Avif => "image/avif",
             Self::Svg => "image/svg+xml",
         }
     }
@@ -61,18 +106,44 @@ impl Format {
             Self::Png => "png",
             Self::Jpeg => "jpg",
             Self::Webp => "webp",
+            Self::Heic => "heic",
+            Self::Heif => "heif",
+            Self::Avif => "avif",
             Self::Svg => "svg",
         }
     }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash)]
 pub enum Mode {
-    Visual,
-    Smart,
-    Compact,
+    High,
+    #[default]
+    Balanced,
+    Extreme,
     Lossless,
 }
+
+impl Mode {
+    fn min_score(self) -> f64 {
+        match self {
+            Self::High => 90.,
+            Self::Balanced => 82.,
+            Self::Extreme => 72.,
+            Self::Lossless => 100.,
+        }
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "high" | "visual" => Some(Self::High),
+            "balanced" | "auto" => Some(Self::Balanced),
+            "extreme" | "compact" => Some(Self::Extreme),
+            "lossless" => Some(Self::Lossless),
+            _ => None,
+        }
+    }
+}
+
+pub use heif::preview_png;
 
 pub struct Compressed {
     pub score: Option<f64>,
@@ -88,39 +159,23 @@ pub fn process(
     mode: Mode,
     target: Option<Format>,
 ) -> Result<Compressed> {
-    let target = target.unwrap_or(format);
-    if target != format || (mode == Mode::Visual && format != Format::Svg) {
-        return visual::process(bytes, format, mode, target);
-    }
-    match format {
-        Format::Svg => return svg::compress(bytes),
-        Format::Jpeg | Format::Webp => return jpeg_webp::compress(bytes, format, mode),
-        Format::Png => {}
-    }
-    let image = decode(bytes)?;
-    let (bytes, method) = image.compress(bytes.len(), mode)?;
-    let check = decode(&bytes)?;
-    ensure!((check.w, check.h) == (image.w, image.h), "尺寸校验未通过");
-    ensure!(
-        mode != Mode::Lossless || image.pixels == check.pixels,
-        "无损校验未通过"
-    );
-    let (width, height) = image.display_dimensions();
-    Ok(Compressed {
-        score: None,
-        bytes,
-        width,
-        height,
-        method,
-    })
+    Source::Local.process(bytes, format, mode, target)
 }
 
-fn check_dimensions(width: u32, height: u32) -> Result<()> {
-    ensure!(
-        u64::from(width) * u64::from(height) <= 32_000_000,
-        "图片超过 3200 万像素"
-    );
-    Ok(())
+impl Source {
+    pub fn process(
+        self,
+        bytes: &[u8],
+        format: Format,
+        mode: Mode,
+        target: Option<Format>,
+    ) -> Result<Compressed> {
+        let target = target.unwrap_or(format);
+        if format == Format::Svg && target == Format::Svg {
+            return svg::compress(bytes);
+        }
+        visual::process(bytes, format, mode, target, self)
+    }
 }
 
 struct Picture {
@@ -132,7 +187,20 @@ struct Picture {
     info: png::Info<'static>,
 }
 
+fn pixel_buffer(size: usize) -> Result<Vec<u8>> {
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(size)
+        .map_err(|_| anyhow::anyhow!("内存不足，无法按原尺寸读取图片"))?;
+    pixels.resize(size, 0);
+    Ok(pixels)
+}
+
 fn decode(bytes: &[u8]) -> Result<Picture> {
+    decode_png(bytes, Source::Local)
+}
+
+fn decode_png(bytes: &[u8], source: Source) -> Result<Picture> {
     let mut dec = Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(Transformations::EXPAND);
     let mut r = dec.read_info()?;
@@ -146,7 +214,7 @@ fn decode(bytes: &[u8]) -> Result<Picture> {
         src.bit_depth != png::BitDepth::Sixteen,
         "暂不处理 16 位 PNG"
     );
-    check_dimensions(src.width, src.height)?;
+    source.check_dimensions(src.width, src.height)?;
     ensure!(
         src.coding_independent_code_points
             .is_none_or(|c| c.color_primaries == 1
@@ -162,11 +230,10 @@ fn decode(bytes: &[u8]) -> Result<Picture> {
     info.source_gamma = src.gamma();
     info.source_chromaticities = src.chromaticities();
     info.icc_profile = src.icc_profile.clone();
-    let mut buf = vec![
-        0;
+    let mut buf = pixel_buffer(
         r.output_buffer_size()
-            .ok_or_else(|| anyhow::anyhow!("PNG 画布过大"))?
-    ];
+            .ok_or_else(|| anyhow::anyhow!("PNG 画布过大"))?,
+    )?;
     let frame = r.next_frame(&mut buf)?;
     // eXIf can follow the image data. Read through IEND before copying orientation.
     r.finish()?;
@@ -300,17 +367,11 @@ impl Picture {
         self.encode(&indices, Some(&palette)).map(Some)
     }
 
-    fn palette(&self, colors: u32, compact: bool) -> Result<Vec<u8>> {
-        self.quantize(colors, compact, if compact { 0.5 } else { 0.75 })
-    }
-    fn quantize(&self, colors: u32, compact: bool, dither: f32) -> Result<Vec<u8>> {
+    fn quantize(&self, colors: u32, dither: f32) -> Result<Vec<u8>> {
         let mut attr = imagequant::new();
         attr.set_speed(3)?;
-        if compact {
-            attr.set_quality(if colors < 256 { 80 } else { 0 }, 98)?;
-        } else {
-            attr.set_quality(93, 100)?;
-        }
+        // All modes compare the same palette candidates after decoding.
+        attr.set_quality(60, 100)?;
         attr.set_max_colors(colors)?;
         let mut im = attr.new_image_borrowed(&self.pixels, self.w as usize, self.h as usize, 0.)?;
         let mut q = attr.quantize(&mut im)?;
@@ -320,7 +381,7 @@ impl Picture {
     }
     // Quantize residuals against the same reconstructed neighbours as the PNG Paeth filter.
     // The error bound applies per sample, so it cannot accumulate across the scanline.
-    fn predict(&self, tol: i32, adjust_alpha: bool) -> Result<Vec<u8>> {
+    fn predict(&self, tol: i32) -> Result<Vec<u8>> {
         let channels = if self.grayscale { 1 } else { 3 };
         let n = channels + usize::from(!self.opaque);
         let stride = self.w as usize * n;
@@ -330,7 +391,7 @@ impl Picture {
                 let alpha = ch == channels;
                 let v = if alpha { p.a } else { [p.r, p.g, p.b][ch] };
                 let i = data.len();
-                if (alpha && !adjust_alpha) || v == 0 || v == 255 || tol == 0 {
+                if alpha || v == 0 || v == 255 || tol == 0 {
                     data.push(v);
                     continue;
                 }
@@ -357,13 +418,6 @@ impl Picture {
                     c
                 };
                 let delta = v as i32 - pred;
-                let tol = if alpha {
-                    1
-                } else if adjust_alpha && p.a < 150 {
-                    6
-                } else {
-                    tol
-                };
                 let step = 2 * tol + 1;
                 let rounded = (delta.abs() + tol) / step * step;
                 data.push((pred + delta.signum() * rounded).clamp(0, 255) as u8);
@@ -373,93 +427,17 @@ impl Picture {
     }
 }
 
-impl Picture {
-    fn compress(&self, size: usize, mode: Mode) -> Result<(Vec<u8>, &'static str)> {
-        let indexed = self.exact_palette()?;
-        let target = size * 2 / 5;
-        // Few-colour art and smooth gradients often compress better without dithering.
-        let mut exact = None;
-        if mode == Mode::Lossless
-            || indexed.is_some()
-            || self.grayscale
-            || size < self.pixels.len() / 4
-        {
-            let direct = self.predict(0, false)?;
-            let candidate = match indexed {
-                Some(indexed) if indexed.len() < direct.len() => (indexed, "无损调色板"),
-                _ => (direct, "像素无损"),
-            };
-            if mode == Mode::Lossless || candidate.0.len() <= target {
-                return Ok(candidate);
-            }
-            exact = Some(candidate);
-        }
-        if mode == Mode::Compact {
-            let mut best = exact;
-            if !self.grayscale {
-                let palette = self
-                    .palette(176, true)
-                    .or_else(|_| self.palette(256, true))?;
-                if palette.len() < size && best.is_none() {
-                    return Ok((palette, "小体积调色板"));
-                }
-                if best.as_ref().is_none_or(|(v, _)| palette.len() < v.len()) {
-                    best = Some((palette, "小体积调色板"));
-                }
-            }
-            let predicted = self.predict(3, false)?;
-            return Ok(match best {
-                Some(candidate) if candidate.0.len() <= predicted.len() => candidate,
-                _ => (predicted, "真彩压缩"),
-            });
-        }
-        let mut best = (self.predict(1, false)?, "精细压缩");
-        if let Some(candidate) = exact
-            && candidate.0.len() <= best.0.len()
-        {
-            best = candidate;
-        }
-        if best.0.len() <= target {
-            return Ok(best);
-        }
-        if !self.grayscale
-            && let Ok(indexed) = self.palette(256, false)
-        {
-            if indexed.len() < best.0.len() {
-                best = (indexed, "智能调色板");
-            }
-            if best.0.len() <= target {
-                return Ok(best);
-            }
-            if let Ok(smaller) = self.palette(224, false)
-                && smaller.len() < best.0.len()
-            {
-                best = (smaller, "智能调色板");
-            }
-        }
-        for (error, adjust_alpha) in [(2, false), (3, false), (4, true)] {
-            if best.0.len() <= target || (adjust_alpha && self.opaque) {
-                break;
-            }
-            let out = self.predict(error, adjust_alpha)?;
-            if out.len() < best.0.len() {
-                best = (
-                    out,
-                    if adjust_alpha {
-                        "透明度优化"
-                    } else {
-                        "真彩压缩"
-                    },
-                );
-            }
-        }
-        Ok(best)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn original_dimensions_and_mode_defaults() {
+        assert_eq!(Mode::default(), Mode::Balanced);
+        assert!(Source::Local.check_dimensions(12000, 12000).is_ok());
+        assert!(Source::Upload.check_dimensions(12000, 12000).is_err());
+        assert!(Source::Local.check_dimensions(u32::MAX, u32::MAX).is_err());
+        assert_eq!(Format::from_extension("JFIF"), Some(Format::Jpeg));
+    }
     #[test]
     fn png_orientation_before_and_after_idat() -> Result<()> {
         let orientation = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
@@ -483,7 +461,7 @@ mod tests {
             assert_eq!(image.dimensions(), (2, 3));
             assert_eq!(image[(0, 0)].0, [0, 0, 255]);
             assert_eq!(image[(1, 0)].0, [255, 0, 0]);
-            for mode in [Mode::Visual, Mode::Lossless] {
+            for mode in [Mode::High, Mode::Lossless] {
                 let png = process(&bytes, Format::Png, mode, None)?;
                 assert_eq!((png.width, png.height), (2, 3));
                 assert_eq!(
@@ -510,7 +488,7 @@ mod tests {
     fn visual_transcodes_every_raster_pair() -> Result<()> {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="32" height="48" fill="red"/></svg>"#;
         for src in [Format::Png, Format::Jpeg, Format::Webp] {
-            let first = process(svg, Format::Svg, Mode::Visual, Some(src))?;
+            let first = process(svg, Format::Svg, Mode::High, Some(src))?;
             let signature = |f| match f {
                 Format::Png => image::ImageFormat::Png,
                 Format::Jpeg => image::ImageFormat::Jpeg,
@@ -518,7 +496,7 @@ mod tests {
             };
             assert_eq!(image::guess_format(&first.bytes)?, signature(src));
             for dst in [Format::Png, Format::Jpeg, Format::Webp] {
-                let out = process(&first.bytes, src, Mode::Visual, Some(dst))?;
+                let out = process(&first.bytes, src, Mode::High, Some(dst))?;
                 assert_eq!(image::guess_format(&out.bytes)?, signature(dst));
                 let check = if dst == Format::Png {
                     let p = decode(&out.bytes)?;
@@ -541,14 +519,18 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn visual_keeps_alpha_and_never_expands() -> Result<()> {
+    fn all_modes_keep_alpha_and_never_expand() -> Result<()> {
         let bytes = include_bytes!("../assets/yangmei-96.png");
-        let out = process(bytes, Format::Png, Mode::Visual, None)?;
-        assert!(out.bytes.len() <= bytes.len());
-        assert!(out.bytes == bytes || out.score.is_some_and(|score| score >= 90.));
         let a = decode(bytes)?;
-        let b = decode(&out.bytes)?;
-        assert!(a.pixels.iter().zip(b.pixels).all(|(p, q)| p.a == q.a));
+        let mut previous_size = bytes.len();
+        for mode in [Mode::Lossless, Mode::High, Mode::Balanced, Mode::Extreme] {
+            let out = process(bytes, Format::Png, mode, None)?;
+            assert!(out.bytes.len() <= previous_size);
+            previous_size = out.bytes.len();
+            assert!(out.bytes == bytes || out.score.is_some_and(|score| score >= mode.min_score()));
+            let b = decode(&out.bytes)?;
+            assert!(a.pixels.iter().zip(b.pixels).all(|(p, q)| p.a == q.a));
+        }
         assert!(process(bytes, Format::Png, Mode::Lossless, Some(Format::Jpeg)).is_err());
         Ok(())
     }
@@ -568,17 +550,19 @@ mod tests {
     #[test]
     fn exact_rgba_roundtrip() {
         let src = fixture();
-        let data = src.compress(99999, Mode::Lossless).unwrap().0;
+        let data = process(&src.predict(0).unwrap(), Format::Png, Mode::Lossless, None)
+            .unwrap()
+            .bytes;
         assert_eq!(decode(&data).unwrap().pixels, src.pixels);
     }
     #[test]
     fn error_bound_and_alpha() {
         let src = fixture();
-        for (t, alpha) in [(1, false), (2, false), (3, false), (4, true)] {
-            let dst = decode(&src.predict(t, alpha).unwrap()).unwrap();
+        for t in 1..=6 {
+            let dst = decode(&src.predict(t).unwrap()).unwrap();
             for (p, q) in src.pixels.iter().zip(dst.pixels) {
-                let bound = if alpha && p.a < 150 { 6 } else { t as u8 };
-                assert!(p.a.abs_diff(q.a) <= u8::from(alpha));
+                let bound = t as u8;
+                assert_eq!(p.a, q.a);
                 assert!(
                     p.r.abs_diff(q.r) <= bound
                         && p.g.abs_diff(q.g) <= bound
@@ -589,7 +573,14 @@ mod tests {
     }
     #[test]
     fn compact_preserves_dimensions_and_transparency() {
-        let data = fixture().compress(99999, Mode::Compact).unwrap().0;
+        let data = process(
+            &fixture().predict(0).unwrap(),
+            Format::Png,
+            Mode::Extreme,
+            None,
+        )
+        .unwrap()
+        .bytes;
         let img = decode(&data).unwrap();
         assert_eq!((img.w, img.h, img.opaque), (64, 64, false));
     }
@@ -631,8 +622,8 @@ mod tests {
                 })
                 .collect(),
         };
-        let direct = gradient.predict(0, false)?;
-        let (compact, _) = gradient.compress(direct.len(), Mode::Compact)?;
+        let direct = gradient.predict(0)?;
+        let compact = process(&direct, Format::Png, Mode::Extreme, None)?.bytes;
         assert!(compact.len() <= direct.len());
         let output = decode(&compact)?;
         assert!(
@@ -653,7 +644,7 @@ mod tests {
             p.g = p.r;
             p.b = p.r;
         }
-        let out = src.compress(10000, Mode::Lossless)?.0;
+        let out = process(&src.predict(0)?, Format::Png, Mode::Lossless, None)?.bytes;
         let check = decode(&out)?;
         assert!(check.grayscale && !check.opaque);
         assert_eq!(src.pixels, check.pixels);
